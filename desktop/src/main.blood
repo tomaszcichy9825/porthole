@@ -1,0 +1,11 @@
+/// Porthole: watch and search Frigate cameras.
+namespace porthole.main
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost, ui.MacUnsafeHost, porthole.media.Media, std.sys.Host } {
+        let r = porthole.rig.open(.Standard { min_w_pt: 820.0, min_h_pt: 520.0 }, std.sys.Env.var_non_empty("PORTHOLE_SERVER") ?? "")
+        while porthole.rig.turn(mut r, 200) {}
+        porthole.rig.close(mut r)
+    }
+    0
+}

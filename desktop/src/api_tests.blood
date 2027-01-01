@@ -1,0 +1,31 @@
+namespace porthole.api
+
+priv fn b(s: str) -> Vec<u8> { std.bytes.of_str(s) }
+
+test "cameras follow Frigate's order and skip hidden ones" {
+    let c = cameras(b("{\"auth\":{},\"cameras\":{\"b\":{\"enabled\":true,\"ui\":{\"order\":2,\"dashboard\":true},\"detect\":{\"width\":640,\"height\":480},\"live\":{\"streams\":{\"Main\":\"b_main\"}}},\"a\":{\"ui\":{\"order\":1}},\"off\":{\"enabled\":false},\"hid\":{\"ui\":{\"dashboard\":false}}}}").view_of())?
+    assert c.len() == 2
+    assert c[0].name == "a" && c[0].stream == "a"
+    assert c[1].stream == "b_main" && c[1].aspect > 1.33 && c[1].aspect < 1.34
+}
+
+test "recordings allow a missing motion value" {
+    let r = recordings(b("[{\"id\":\"x\",\"start_time\":10.5,\"end_time\":20.5,\"motion\":null,\"duration\":10},{\"start_time\":20.5,\"end_time\":30,\"motion\":7}]").view_of())?
+    assert r.len() == 2 && r[0].motion == 0.0 && r[1].motion == 7.0 && r[1].end == 30.0
+}
+
+test "an event still going on has no end" {
+    let e = events(b("[{\"camera\":\"a\",\"label\":\"person\",\"start_time\":5.0,\"end_time\":null}]").view_of())?
+    assert e[0].end is .None
+}
+
+test "stills of a camera whose name starts the same are left out" {
+    let s = stills(b("[\"preview_front-100.25.webp\",\"preview_front_door-100.5.webp\",\"preview_front-x.webp\"]").view_of(), "front")?
+    assert s.len() == 1 && s[0].at == 1002
+}
+
+test "an error body is refused" {
+    let none: Vec<porthole.timeline.Seg> = []
+    let got = recordings(b("{\"success\":false}").view_of()) catch { _ => { none.push(porthole.timeline.Seg { start: 1.0, end: 2.0 }); none } }
+    assert got.len() == 1
+}

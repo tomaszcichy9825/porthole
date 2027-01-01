@@ -1,0 +1,41 @@
+/// The colours and type. Neutral greys, so that the pictures are the only thing with colour; then
+/// one accent for the present, and one colour for each kind of activity.
+namespace porthole.look
+
+pub const BACK: u32 = 0x0E0E0E
+pub const CARD: u32 = 0x1C1C1C
+pub const HOVER: u32 = 0x282828
+pub const LIFT: u32 = 0x383838
+pub const WHITE: u32 = 0xF7F7F7
+pub const GREY: u32 = 0xA1A1A1
+pub const FAINT: u32 = 0x5C5C5C
+/// The playhead and live dots. `LIVE` is the darker shade that white text can be read on.
+pub const ACCENT: u32 = 0xFF5230
+pub const LIVE: u32 = 0xDB3818
+
+/// The Mac's own typeface; `NUM` has digits of equal width, so that a running clock stays still.
+pub const TEXT: u8 = ui.FACE_REGULAR
+pub const MID: u8 = ui.FACE_MEDIUM
+pub const STRONG: u8 = ui.FACE_SEMIBOLD
+pub const NUM: u8 = ui.FACE_TABULAR_MONO
+
+pub fn ink(rgb: u32) -> ui.Color { ui.Color.from_rgb(rgb, 1.0) }
+
+pub fn kind(label: str) -> u32 {
+    if label == "person" || label == "face" { 0xFFC245 }
+    else if label == "car" || label == "truck" || label == "bus" || label == "motorcycle" || label == "bicycle" || label == "license_plate" { 0xB794FF }
+    else if label == "dog" || label == "cat" || label == "bird" || label == "horse" { 0x4FDB9A }
+    else if label == "motion" { GREY }
+    else { WHITE }
+}
+
+/// `license_plate` or `front_door` as a person would write it.
+pub fn words(label: str) -> str {
+    if label == "motion" { return "Movement" }
+    let s = label.replace("_", " ")
+    if s.len() == 0 { return s }
+    let first: str = "${s[0..1]}"
+    let out = std.text.ascii_upper_str(first)
+    out.push(s[1..s.len()])
+    out
+}

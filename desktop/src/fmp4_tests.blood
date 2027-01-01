@@ -1,0 +1,53 @@
+namespace porthole.fmp4
+
+priv fn wrap(kind: str, body: Vec<u8>) -> Vec<u8> {
+    let n = (body.len() + 8).to_u32()
+    let out: Vec<u8> = [(n >> 24).to_u8(), (n >> 16 & 255).to_u8(), (n >> 8 & 255).to_u8(), (n & 255).to_u8()]
+    for c in std.bytes.of_str(kind) { out.push(c) }
+    for c in body { out.push(c) }
+    out
+}
+
+priv fn words(ws: [u32]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for w in ws {
+        out.push((w >> 24).to_u8())
+        out.push((w >> 16 & 255).to_u8())
+        out.push((w >> 8 & 255).to_u8())
+        out.push((w & 255).to_u8())
+    }
+    out
+}
+
+/// Two samples of 4 and 6 bytes; only the first can start decoding.
+priv fn fragment() -> Vec<u8> {
+    let tfhd = wrap("tfhd", words([0x20000, 1]))
+    let trun = wrap("trun", words([0x605, 2, 80, 0x2000000, 4, 0x10000, 6, 0x1010000]))
+    let traf: Vec<u8> = []
+    for c in tfhd { traf.push(c) }
+    for c in trun { traf.push(c) }
+    let out = wrap("moof", wrap("traf", traf))
+    for c in wrap("mdat", [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]) { out.push(c) }
+    out
+}
+
+test "samples are found with their sizes and sync flags" {
+    let f = fragment()
+    let s = samples(f.view_of(), 1)
+    assert s.len() == 2
+    assert s[0] == Sample { at: 80, len: 4, key: true }
+    assert s[1] == Sample { at: 84, len: 6, key: false }
+    assert samples(f.view_of(), 2).len() == 0
+}
+
+test "cut-off and damaged messages never read past the end" {
+    let f = fragment()
+    for n in 0..f.len() {
+        for s in samples(f[0..n], 1) { assert s.at + s.len <= n }
+        let _ = track(f[0..n])
+        let g = f.clone()
+        g[n] = 255
+        for s in samples(g.view_of(), 1) { assert s.at + s.len <= g.len() }
+        let _ = track(g.view_of())
+    }
+}

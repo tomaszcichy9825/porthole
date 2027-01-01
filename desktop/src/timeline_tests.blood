@@ -1,0 +1,64 @@
+namespace porthole.timeline
+
+priv fn gappy() -> Vec<Seg> {
+    [Seg { start: 100.0, end: 110.0 }, Seg { start: 110.0, end: 120.0 }, Seg { start: 200.0, end: 210.0 }]
+}
+
+test "the playhead sits at its mast and positions round-trip" {
+    let v = View { t: 1000.0, span: 100.0, width: 500.0 }
+    assert v.x_of(1000.0) == 437.5
+    assert v.time_at(v.x_of(970.0)) == 970.0
+}
+
+test "play time skips gaps" {
+    let s = gappy()
+    assert to_play(s, 100.0, 115.0) == 15.0
+    assert to_play(s, 100.0, 150.0) == 20.0
+    assert to_play(s, 100.0, 205.0) == 25.0
+    assert to_play(s, 110.0, 205.0) == 15.0
+}
+
+test "gaps are found and stepped over" {
+    let s = gappy()
+    assert !recorded_at(s, 50.0)
+    assert recorded_at(s, 110.5)
+    assert !recorded_at(s, 150.0)
+    assert next_recorded(s, 150.0) == .Some(200.0)
+    assert next_recorded(s, 10.0) == .Some(100.0)
+    assert next_recorded(s, 300.0) is .None
+}
+
+test "merging a block replaces it and keeps order" {
+    let s = gappy()
+    merge(mut s, [Seg { start: 120.0, end: 130.0 }, Seg { start: 100.0, end: 111.0 }, Seg { start: 90.0, end: 95.0 }], 100.0, 200.0)
+    assert s.len() == 3
+    assert s[0].end == 111.0 && s[1].start == 120.0 && s[2].start == 200.0
+}
+
+test "labels never crowd" {
+    assert label_step(View { t: 0.0, span: 3600.0, width: 1000.0 }, 80.0) == 300.0
+    assert label_step(View { t: 0.0, span: 604800.0, width: 1000.0 }, 80.0) == 86400.0
+}
+
+test "zoom stays in range" {
+    assert zoomed(100.0, 0.001) == MIN_SPAN
+    assert zoomed(100.0, 1.0e9) == MAX_SPAN
+    assert zoomed(100.0, -1.0) == 100.0
+}
+
+test "clock and day" {
+    // 2027-01-01 18:35:12 UTC
+    assert clock(1798828512.4, 0, true) == "18:35:12"
+    assert clock(1798828512.4, 3600, false) == "19:35"
+    assert day(1798828512.4, 0) == "Friday 1 January"
+    assert day(1835395200.0, 0) == "Tuesday 29 February"
+}
+
+test "dates convert both ways and months step over the year" {
+    for n in [0i64, 59, 11016, 20819, 21242] { assert day_of(date_of(n)) == n }
+    assert parse_day("2027-01-01") == .Some(20819)
+    assert date_of(20819) == Date { year: 2027, month: 1, day: 1 }
+    assert parse_day("2027-13-01") is .None && parse_day("soon") is .None
+    assert month_step(Date { year: 2027, month: 1, day: 9 }, -1) == Date { year: 2026, month: 12, day: 1 }
+    assert month_step(Date { year: 2026, month: 12, day: 9 }, 1) == Date { year: 2027, month: 1, day: 1 }
+}

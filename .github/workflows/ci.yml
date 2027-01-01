@@ -7,17 +7,12 @@ on:
 
 jobs:
   checks:
-    runs-on: ubuntu-latest
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-      - name: Install
-        run: cd app && npm ci
-      - name: Lint
-        run: cd app && CI=1 npx expo lint
-      - name: Typecheck
-        run: cd app && npx tsc --noEmit
+      - name: Install Blood
+        run: curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/v0.0.30/tools/install/install.sh | sh -s -- --version 0.0.30
       - name: Test
-        run: cd app && npm test --if-present
+        run: make test
+      - name: Build
+        run: make app

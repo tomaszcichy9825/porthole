@@ -1,0 +1,140 @@
+/// Reads the parts of Frigate's JSON that Porthole uses. Fields it does not know are ignored.
+namespace porthole.api
+
+@derive(Eq, Show)
+pub struct CameraInfo {
+    pub name: str
+    /// What to call it on screen.
+    pub title: str
+    /// The go2rtc stream to watch live.
+    pub stream: str
+    pub aspect: f32
+    pub order: i64
+}
+
+@derive(Eq, Show)
+pub struct Event {
+    pub camera: str
+    pub label: str
+    pub start: f64
+    /// Still going on when absent.
+    pub end: Option<f64>
+}
+
+@derive(Eq, Show)
+pub struct Preview {
+    pub camera: str
+    pub src: str
+    pub start: f64
+    pub end: f64
+}
+
+/// Cameras that are switched on and shown on Frigate's own dashboard, in its order.
+pub fn cameras(body: [u8]) -> Vec<CameraInfo> fails { std.json.Bad } {
+    let out: Vec<CameraInfo> = []
+    let list = std.json.Cursor.new(body).field("cameras")?
+    while list.next_field()? is .Some(f) {
+        let c = f.value
+        if !c.bool_or("enabled", true)? { continue }
+        let name = f.key_raw.to_str() catch { _ => continue }
+        let order: i64 = 0
+        if c.opt_field("ui")? is .Some(u) {
+            if !u.bool_or("dashboard", true)? { continue }
+            order = u.i64_or("order", 0)?
+        }
+        let w: f64 = 16.0
+        let h: f64 = 9.0
+        if c.opt_field("detect")? is .Some(d) {
+            w = d.f64_or("width", 16.0)?
+            h = d.f64_or("height", 9.0)?
+        }
+        let stream = name.clone()
+        if c.opt_field("live")? is .Some(l) {
+            if l.opt_field("streams")? is .Some(found) {
+                let s = found
+                if s.next_field()? is .Some(first) { stream = first.value.as_str()? }
+            }
+        }
+        let aspect: f32 = if w > 0.0 && h > 0.0 { (w / h).to_f32() } else { 1.7778 }
+        let title = match c.opt_field("friendly_name")? {
+            .Some(f) => f.as_str() catch { _ => "" }
+            .None => ""
+        }
+        if title == "" { title = porthole.look.words(name) }
+        out.push(CameraInfo { name, title, stream, aspect, order })
+    }
+    out.sort_by { a, b =>
+        if a.order != b.order { if a.order < b.order { Ordering.Less } else { Ordering.Greater } } else { std.Ord.cmp(a.name, b.name) }
+    }
+    out
+}
+
+pub fn recordings(body: [u8]) -> Vec<porthole.timeline.Seg> fails { std.json.Bad } {
+    let out: Vec<porthole.timeline.Seg> = []
+    let c = std.json.Cursor.new(body)
+    while c.next_elem()? is .Some(r) {
+        out.push(porthole.timeline.Seg {
+            start: r.field("start_time")?.as_f64()?
+            end: r.field("end_time")?.as_f64()?
+            motion: (r.opt_f64("motion")? ?? 0.0).to_f32()
+        })
+    }
+    out
+}
+
+pub fn events(body: [u8]) -> Vec<Event> fails { std.json.Bad } {
+    let out: Vec<Event> = []
+    let c = std.json.Cursor.new(body)
+    while c.next_elem()? is .Some(e) {
+        out.push(Event {
+            camera: e.field("camera")?.as_str()?
+            label: e.field("label")?.as_str()?
+            start: e.field("start_time")?.as_f64()?
+            end: e.opt_f64("end_time")?
+        })
+    }
+    out
+}
+
+pub fn previews(body: [u8]) -> Vec<Preview> fails { std.json.Bad } {
+    let out: Vec<Preview> = []
+    let c = std.json.Cursor.new(body)
+    while c.next_elem()? is .Some(p) {
+        out.push(Preview {
+            camera: p.field("camera")?.as_str()?
+            src: p.field("src")?.as_str()?
+            start: p.field("start")?.as_f64()?
+            end: p.field("end")?.as_f64()?
+        })
+    }
+    out
+}
+
+/// Times, in tenths of a second, of the stills named `preview_<camera>-<seconds>.webp`. Frigate
+/// matches names by prefix, so `front` also returns `front_door`; those are left out here.
+pub fn stills(body: [u8], camera: str) -> Vec<Still> fails { std.json.Bad } {
+    let out: Vec<Still> = []
+    let prefix = "preview_$camera-"
+    let c = std.json.Cursor.new(body)
+    while c.next_elem()? is .Some(n) {
+        let name = n.as_str()?
+        let rest = std.text.strip_prefix(name, prefix) catch { _ => continue }
+        let secs = std.text.strip_suffix(rest, ".webp") catch { _ => continue }
+        let t = std.num.parse_f64(secs) catch { _ => continue }
+        if t > 0.0 && t < 1.0e11 { out.push(Still { at: (t * 10.0).to_u64(), file: name }) }
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct Still { pub at: u64, pub file: str }
+
+/// Day numbers that have recordings, from a camera's recordings summary.
+pub fn days(body: [u8]) -> Vec<i64> fails { std.json.Bad } {
+    let out: Vec<i64> = []
+    let c = std.json.Cursor.new(body)
+    while c.next_elem()? is .Some(d) {
+        if porthole.timeline.parse_day(d.field("day")?.as_str()?) is .Some(n) { out.push(n) }
+    }
+    out
+}

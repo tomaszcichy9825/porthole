@@ -1,0 +1,540 @@
+/// What is on screen and how input changes it. Nothing here touches the network or a decoder, so
+/// the whole of it can be tested.
+namespace porthole.app
+
+pub const BLOCK: f64 = 14400.0
+pub const START_SPAN: f64 = 7200.0
+/// How long the timeline must rest before the full recording is opened.
+pub const SETTLE: f64 = 0.12
+
+@derive(Copy, Eq, Show)
+pub enum Phase { Start, Login, Connecting, Ready }
+
+@derive(Copy, Eq, Show)
+pub enum ClipState { Absent, Loading, Ready, Bad }
+
+/// One of Frigate's hourly preview clips.
+@derive(Eq, Show)
+pub struct Clip {
+    pub id: u64
+    pub src: str
+    pub start: f64
+    pub end: f64
+    pub state: ClipState = .Absent
+}
+
+/// The stretch of recording that is open in the player.
+@derive(Copy, Eq, Show)
+pub struct Play {
+    pub from: f64
+    pub to: f64
+    pub sought: f64
+    pub sought_at: f64
+    pub rate: f32
+}
+
+pub struct Cam {
+    pub info: porthole.api.CameraInfo
+    /// The user's own name for it, if they gave one.
+    pub nick: str = ""
+    pub hidden: bool = false
+    pub segs: Vec<porthole.timeline.Seg> = []
+    pub events: Vec<porthole.api.Event> = []
+    pub clips: Vec<Clip> = []
+    pub stills: Vec<porthole.api.Still> = []
+    pub motion_top: f32 = 1.0
+    /// A picture has been shown at least once.
+    pub picture: bool = false
+    /// The picture is the recording itself, not a preview.
+    pub sharp: bool = false
+    pub play: Option<Play> = .None
+    pub play_retry: f64 = 0.0
+    pub live_open: bool = false
+    pub live_retry: f64 = 0.0
+    pub live_track: u32 = 0
+}
+
+/// Something worth looking at: a detection, or a burst of movement where there are none.
+@derive(Eq, Show)
+pub struct Item { pub cam: u64, pub label: str, pub start: f64, pub end: f64, pub peak: f64 }
+
+@derive(Copy, Eq, Show)
+pub enum Pop { Date, View, Save, Help }
+
+/// How the cameras share the window.
+@derive(Copy, Eq, Show)
+pub enum Shape { Auto, Even, Large }
+
+/// Work for the outside world that a message asked for.
+@derive(Eq, Show)
+pub enum Want { Login, Frame(u64), Clip { cam: u64, from: f64, to: f64 }, Reveal, Keep }
+
+/// The part of the enlarged picture that is in view: magnified `by` times about `x`, `y`.
+@derive(Copy, Eq, Show)
+pub struct Lens { pub by: f64 = 1.0, pub x: f64 = 0.5, pub y: f64 = 0.5 }
+
+/// A mouse drag on the timeline: where it began and the time shown then.
+@derive(Copy, Eq, Show)
+pub struct Grab { pub x: f64, pub t: f64, pub moved: bool }
+
+pub struct App {
+    pub phase: Phase = .Start
+    pub note: str = ""
+    pub cams: Vec<Cam> = []
+    pub focus: Option<u64> = .None
+    pub now: f64 = 0.0
+    pub utc_offset: i64 = 0
+    /// The moment in the middle of the timeline.
+    pub t: f64 = 0.0
+    pub live: bool = true
+    pub playing: bool = false
+    pub speed: f64 = 1.0
+    pub span: f64 = START_SPAN
+    pub grab: Option<Grab> = .None
+    pub moved_at: f64 = 0.0
+    pub w: f32 = 1280.0
+    pub h: f32 = 800.0
+    pub wants: Vec<Want> = []
+    pub server: str = ""
+    pub panel: bool = true
+    pub pop: Option<Pop> = .None
+    pub shape: Shape = .Auto
+    /// The camera that gets the most room.
+    pub main: u64 = 0
+    pub lens: Lens = Lens {}
+    /// Where the pointer is on the enlarged picture, and on the timeline.
+    pub over: Option<(f64, f64)> = .None
+    pub hover: Option<f64> = .None
+    pub pan: Option<(f64, f64)> = .None
+    pub panned: bool = false
+    /// The month the calendar shows, and the days that have recordings.
+    pub month: porthole.timeline.Date = porthole.timeline.Date { year: 1970, month: 1, day: 1 }
+    pub days: Vec<i64> = []
+    /// Activity on the day being shown, newest first.
+    pub items: Vec<Item> = []
+    pub filter: str = ""
+    pub scroll: f32 = 0.0
+    /// Which item's picture each thumbnail slot holds.
+    pub thumbs: Vec<u64> = []
+    pub save_cam: u64 = 0
+    /// Whether recordings of the main camera are heard.
+    pub sound: bool = false
+    pub toast: str = ""
+    pub toast_until: f64 = 0.0
+    pub saved: bool = false
+    /// Blocks of four hours whose recordings have arrived.
+    pub known: Vec<i64> = []
+    /// Changes whenever the lanes' contents do.
+    pub rev: u64 = 0
+}
+
+@derive(Eq, Show)
+pub enum Msg {
+    Toggle
+    Speed(f64)
+    Zoom(f64)
+    Live
+    Focus(u64)
+    Back
+    Step(f64)
+    Event(bool)
+    Grab(f64)
+    Drag(f64)
+    Drop(f64)
+    Pan(f64)
+    Login
+    Open(Pop)
+    Close
+    Panel
+    Shape(Shape)
+    Hide(u64)
+    Rename(u64, str)
+    Month(i64)
+    Day(i64)
+    Goto(f64)
+    Filter(str)
+    Hover(f64)
+    Away
+    /// Magnify the enlarged picture about a point, or move the magnified part.
+    Magnify(f64, f64, f64)
+    Press(f64, f64)
+    Slide(f64, f64)
+    Release
+    Frame
+    SaveCam(u64)
+    Clip(f64)
+    Reveal
+    Full
+    Sound
+}
+
+pub fn view_of(a: App) -> porthole.timeline.View {
+    porthole.timeline.View { t: a.t, span: a.span, width: std.f64.max(strip_w(a).to_f64(), 1.0) }
+}
+
+/// Moves to `t`; reaching the present means live.
+pub fn go(mut a: App, t: f64) {
+    a.moved_at = a.now
+    a.live = t >= a.now - 1.0
+    a.t = if a.live { a.now } else { t }
+}
+
+pub fn visible(a: App, i: u64) -> bool {
+    match a.focus { .Some(f) => f == i, .None => !a.cams[i].hidden }
+}
+
+pub fn shown(a: App) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..a.cams.len() { if visible(a, i) { out.push(i) } }
+    out
+}
+
+pub fn title(c: Cam) -> str { if c.nick != "" { c.nick.clone() } else { c.info.title.clone() } }
+
+/// Dragging, or only just stopped.
+pub fn moving(a: App) -> bool { a.grab is .Some(_) || a.now - a.moved_at < SETTLE }
+
+/// Faster speeds step through the preview clips instead of playing the recording.
+pub fn fast(a: App) -> bool { a.playing && a.speed > 2.0 }
+
+pub fn known_at(a: App, t: f64) -> bool { a.known.contains(std.f64.floor(t / BLOCK).to_i64()) }
+
+pub fn event_at(c: Cam, t: f64, now: f64) -> Option<str> {
+    for e in c.events {
+        if t >= e.start && t <= (e.end ?? now) { return .Some(e.label.clone()) }
+    }
+    .None
+}
+
+/// Steps to the next or previous item in the list; past its end, to the day beside it.
+priv fn jump_event(mut a: App, forward: bool) {
+    let best: Option<f64> = .None
+    for e in a.items {
+        if a.filter != "" && e.label != a.filter { continue }
+        if forward {
+            if e.start > a.t + 1.0 && e.start < (best ?? std.f64.INFINITY) { best = .Some(e.start) }
+        } else if e.start < a.t - 3.0 && e.start > (best ?? 0.0) {
+            best = .Some(e.start)
+        }
+    }
+    if best is .Some(t) { go(mut a, t); return }
+    let first = (porthole.timeline.day_number(a.t, a.utc_offset) * 86400 - a.utc_offset).to_f64()
+    if !forward { go(mut a, first - 1.0) } else if first + 86400.0 < a.now { go(mut a, first + 86400.0) }
+}
+
+/// Magnifies by `f` while the point under the pointer stays where it is.
+pub fn magnified(l: Lens, x: f64, y: f64, f: f64) -> Lens {
+    let by = std.f64.clamp(l.by * f, 1.0, 12.0)
+    if by < 1.02 { return Lens {} }
+    Lens { by, x: lens_at(l.x, l.by, x, by), y: lens_at(l.y, l.by, y, by) }
+}
+
+priv fn lens_at(centre: f64, was: f64, p: f64, by: f64) -> f64 {
+    let under = centre + (p - centre) / was
+    std.f64.clamp((under - p / by) / (1.0 - 1.0 / by), 0.0, 1.0)
+}
+
+/// What the list shows after the filter.
+pub fn listed(a: App) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for k in 0..a.items.len() { if a.filter == "" || a.items[k].label == a.filter { out.push(k) } }
+    out
+}
+
+pub fn labels(a: App) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in a.items { if !out.contains(e.label) { out.push(e.label.clone()) } }
+    out.sort()
+    out
+}
+
+/// How many bursts of movement a camera without detections may put in the list for one day.
+const BURSTS: u64 = 60
+
+/// Everything that happened on the day of `a.t`, newest first. Cameras that only record have no
+/// detections, so for them the busiest tenth of the day's footage stands in.
+pub fn activity(a: App) -> Vec<Item> {
+    let out: Vec<Item> = []
+    let from = (porthole.timeline.day_number(a.t, a.utc_offset) * 86400 - a.utc_offset).to_f64()
+    let to = from + 86400.0
+    for i in 0..a.cams.len() {
+        if !visible(a, i) { continue }
+        let c = a.cams[i]
+        if c.events.len() > 0 {
+            for e in c.events {
+                if e.start < from || e.start >= to { continue }
+                let end = e.end ?? a.now
+                out.push(Item { cam: i, label: e.label.clone(), start: e.start, end, peak: std.f64.min(e.start + 2.0, end) })
+            }
+            continue
+        }
+        for b in bursts(c.segs, from, to) { out.push(Item { cam: i, label: "motion", start: b.0, end: b.1, peak: b.2 }) }
+    }
+    out.sort_by { x, y => if x.start > y.start { Ordering.Less } else if x.start < y.start { Ordering.Greater } else { Ordering.Equal } }
+    out
+}
+
+/// Start, end and busiest moment of each burst of movement in `[from, to)`.
+priv fn bursts(segs: [porthole.timeline.Seg], from: f64, to: f64) -> Vec<(f64, f64, f64)> {
+    let all: Vec<f32> = []
+    for s in segs { if s.start >= from && s.start < to { all.push(s.motion) } }
+    if all.len() < 6 { return [] }
+    all.sort_by { x, y => if x < y { Ordering.Less } else if x > y { Ordering.Greater } else { Ordering.Equal } }
+    let least = std.f32.max(all[all.len() * 9 / 10], std.f32.max(all[all.len() / 2] * 1.5, 1.0))
+    let found: Vec<(f64, f64, f64)> = []
+    let force: Vec<f32> = []
+    for s in segs {
+        if s.start < from || s.start >= to || s.motion < least { continue }
+        let n = found.len()
+        if n > 0 && s.start - found[n - 1].1 <= 45.0 {
+            found[n - 1].1 = s.end
+            if s.motion > force[n - 1] { force[n - 1] = s.motion; found[n - 1].2 = (s.start + s.end) / 2.0 }
+        } else {
+            found.push((s.start, s.end, (s.start + s.end) / 2.0))
+            force.push(s.motion)
+        }
+    }
+    if found.len() <= BURSTS { return found }
+    let order = force.clone()
+    order.sort_by { x, y => if x > y { Ordering.Less } else if x < y { Ordering.Greater } else { Ordering.Equal } }
+    let bar = order[BURSTS - 1]
+    let out: Vec<(f64, f64, f64)> = []
+    for k in 0..found.len() {
+        // Of equals, the newest.
+        let j = found.len() - 1 - k
+        if force[j] >= bar && out.len() < BURSTS { out.push(found[j]) }
+    }
+    out
+}
+
+pub fn say(mut a: App, move what: str) {
+    a.toast = what
+    a.toast_until = a.now + 4.0
+    a.saved = false
+}
+
+pub fn apply(mut a: App, move msg: Msg) {
+    match move msg {
+        .Toggle => {
+            if a.live { a.live = false; a.playing = false; a.moved_at = a.now } else { a.playing = !a.playing }
+        }
+        .Speed(x) => { a.speed = x }
+        .Zoom(f) => { a.span = porthole.timeline.zoomed(a.span, f) }
+        .Live => { a.playing = false; go(mut a, a.now) }
+        .Focus(i) => if i < a.cams.len() {
+            // With one large picture, a small one takes its place first.
+            if a.focus == .Some(i) { a.focus = .None }
+            else if a.focus is .None && large(a) && a.main != i { a.main = i }
+            else { a.focus = .Some(i); a.main = i }
+            a.save_cam = i
+            look(mut a)
+        }
+        .Back => {
+            if a.pop is .Some(_) { a.pop = .None } else if a.lens.by > 1.0 { a.lens = Lens {} } else { a.focus = .None; look(mut a) }
+        }
+        .Step(d) => go(mut a, a.t + d)
+        .Event(forward) => jump_event(mut a, forward)
+        .Grab(x) => { a.grab = .Some(Grab { x, t: a.t, moved: false }) }
+        .Drag(x) => {
+            let .Some(g) = a.grab else { return }
+            let moved = g.moved || std.f64.abs(x - g.x) > 3.0
+            if !moved { return }
+            a.playing = false
+            a.grab = .Some(Grab { x: g.x, t: g.t, moved })
+            go(mut a, g.t - (x - g.x) * a.span / view_of(a).width)
+        }
+        .Drop(x) => {
+            let .Some(g) = a.grab else { return }
+            a.grab = .None
+            // A click without a drag goes to the time that was clicked.
+            if g.moved { a.moved_at = a.now } else { go(mut a, view_of(a).time_at(x)) }
+        }
+        .Pan(dx) => {
+            a.playing = false
+            go(mut a, a.t + dx * a.span / view_of(a).width)
+        }
+        .Login => { a.pop = .None; a.wants.push(.Login) }
+        .Open(p) => {
+            a.pop = if a.pop == .Some(p) { .None } else { .Some(p) }
+            a.month = porthole.timeline.month_step(porthole.timeline.date_of(porthole.timeline.day_number(a.t, a.utc_offset)), 0)
+        }
+        .Close => { a.pop = .None }
+        .Panel => { a.panel = !a.panel; a.wants.push(.Keep) }
+        .Shape(s) => { a.shape = s; a.wants.push(.Keep) }
+        .Hide(i) => {
+            // The last one stays: an empty window helps nobody.
+            if i < a.cams.len() && (a.cams[i].hidden || shown(a).len() > 1) { a.cams[i].hidden = !a.cams[i].hidden }
+            look(mut a)
+            a.wants.push(.Keep)
+        }
+        .Rename(i, name) => { if i < a.cams.len() { a.cams[i].nick = name; a.wants.push(.Keep) } }
+        .Month(by) => { a.month = porthole.timeline.month_step(a.month, by) }
+        .Day(n) => {
+            a.pop = .None
+            a.playing = false
+            go(mut a, a.t + (n - porthole.timeline.day_number(a.t, a.utc_offset)).to_f64() * 86400.0)
+        }
+        .Goto(t) => {
+            go(mut a, t)
+            a.playing = !a.live
+            if fast(a) { a.speed = 1.0 }
+        }
+        .Filter(f) => { a.filter = f }
+        .Hover(x) => { a.hover = .Some(x) }
+        .Away => { a.hover = .None; a.over = .None }
+        .Magnify(x, y, f) => { a.lens = magnified(a.lens, x, y, f) }
+        .Press(x, y) => { a.pan = .Some((x, y)); a.panned = false }
+        .Slide(x, y) => {
+            a.over = .Some((x, y))
+            let .Some(p) = a.pan else { return }
+            if !a.panned && std.f64.abs(x - p.0) + std.f64.abs(y - p.1) < 0.005 { return }
+            a.panned = true
+            if a.lens.by <= 1.0 { return }
+            let k = 1.0 / (a.lens.by - 1.0)
+            a.lens = Lens { by: a.lens.by, x: std.f64.clamp(a.lens.x - (x - p.0) * k, 0.0, 1.0), y: std.f64.clamp(a.lens.y - (y - p.1) * k, 0.0, 1.0) }
+            a.pan = .Some((x, y))
+        }
+        .Release => {
+            if a.pan is .Some(_) && !a.panned && a.lens.by <= 1.0 { a.focus = .None; look(mut a) }
+            a.pan = .None
+        }
+        .Frame => {
+            for i in shown(a) { a.wants.push(.Frame(i)) }
+            say(mut a, "Saving picture")
+        }
+        .SaveCam(i) => { a.save_cam = i }
+        .Clip(secs) => {
+            a.pop = .None
+            // While live there is nothing after this moment yet, so it is the stretch before.
+            let from = if a.t + secs > a.now - 5.0 { a.now - 5.0 - secs } else { a.t }
+            a.wants.push(.Clip { cam: a.save_cam, from, to: from + secs })
+            say(mut a, "Saving clip")
+            a.toast_until = a.now + 600.0
+        }
+        .Reveal => { a.wants.push(.Reveal) }
+        .Full => {}
+        .Sound => { a.sound = !a.sound }
+    }
+}
+
+/// After the set of cameras on screen changed.
+priv fn look(mut a: App) {
+    a.lens = Lens {}
+    a.pan = .None
+    a.over = .None
+    a.rev += 1
+}
+
+pub fn on(mut a: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    if msg is .Full { cmds.fullscreen() }
+    apply(mut a, msg)
+    cmds
+}
+
+// ---- sizes -----------------------------------------------------------------------------------
+
+pub const MIN_W: f32 = 820.0
+pub const MIN_H: f32 = 520.0
+pub const TOP: f32 = 52.0
+pub const BAR: f32 = 64.0
+pub const RULER: f32 = 30.0
+/// Clear space at the window's edges.
+pub const EDGE: f32 = 12.0
+/// Column left of the timeline that holds the camera names.
+pub const GUTTER: f32 = 120.0
+pub const PANEL: f32 = 292.0
+pub const GAP: f32 = 8.0
+/// Most of the window belongs to the pictures, however many lanes there are.
+const LANES_SHARE: f32 = 0.3
+
+pub fn strip_w(a: App) -> f32 { std.f32.max(a.w - GUTTER - EDGE, 1.0) }
+
+pub fn lane_count(a: App) -> u64 { shown(a).len() }
+
+pub fn lane_h(a: App) -> f32 {
+    let n = std.num.max(lane_count(a), 1).to_f32()
+    std.f32.floor(std.f32.clamp(a.h * LANES_SHARE / n, 12.0, 36.0))
+}
+
+pub fn lanes_h(a: App) -> f32 { lane_count(a).to_f32() * lane_h(a) }
+
+/// The list gives way before the pictures get too narrow.
+pub fn panel_open(a: App) -> bool { a.panel && a.w >= 900.0 }
+
+/// Width and height left for the pictures.
+pub fn stage(a: App) -> (f32, f32) {
+    let w = a.w - EDGE * 2.0 - if panel_open(a) { PANEL } else { 0.0 }
+    (w, std.f32.max(a.h - TOP - BAR - lanes_h(a) - RULER, 40.0))
+}
+
+/// Columns, rows and tile size that show `n` pictures as large as possible, side by side.
+pub fn grid(n: u64, w: f32, h: f32) -> (u64, u64, f32, f32) {
+    let best: (u64, u64, f32, f32) = (1, 1, 0.0, 0.0)
+    for cols in 1..n + 1 {
+        let rows = (n + cols - 1) / cols
+        let tw = (w - GAP * (cols - 1).to_f32()) / cols.to_f32()
+        let th = (h - GAP * (rows - 1).to_f32()) / rows.to_f32()
+        // Sized for 16:9; other shapes sit inside their tile.
+        let fit = std.f32.min(tw, th * 16.0 / 9.0)
+        if fit > best.2 { best = (cols, rows, fit, fit * 9.0 / 16.0) }
+    }
+    best
+}
+
+/// One large picture with the other `n - 1` beside it in columns: the two widths, and the columns.
+pub fn beside(n: u64, w: f32, h: f32) -> (f32, f32, u64) {
+    let best: (f32, f32, u64) = (0.0, 0.0, 1)
+    for cols in 1..n {
+        let rows = (n - 1 + cols - 1) / cols
+        let tall = (h - GAP * (rows - 1).to_f32()) / rows.to_f32() * 16.0 / 9.0
+        // At most half as wide as the large one, or it would not stand out.
+        let wide = (w - GAP * cols.to_f32()) / (cols.to_f32() + 2.0)
+        let small = std.f32.min(tall, wide)
+        let big = std.f32.min(w - (small + GAP) * cols.to_f32(), h * 16.0 / 9.0)
+        if big * small > best.0 * best.1 { best = (big, small, cols) }
+    }
+    best
+}
+
+/// Whether one picture is larger than the rest.
+pub fn large(a: App) -> bool {
+    let n = shown(a).len()
+    if n < 2 { return false }
+    match a.shape {
+        .Even => false
+        .Large => true
+        .Auto => {
+            let (w, h) = stage(a)
+            let (_, _, tw, th) = grid(n, w, h)
+            let (big, small, _) = beside(n, w, h)
+            let others = (n - 1).to_f32()
+            big * big * 9.0 / 16.0 + others * small * small * 9.0 / 16.0 > n.to_f32() * tw * th * 1.05
+        }
+    }
+}
+
+// ---- what is remembered ----------------------------------------------------------------------
+
+/// One line per setting; a camera's line holds its name, whether it is hidden and its own title.
+pub fn keep(a: App) -> str {
+    let out = "panel ${if a.panel { "1" } else { "0" }}\nshape ${match a.shape { .Auto => "auto", .Even => "even", .Large => "large" }}\nmain ${if a.main < a.cams.len() { a.cams[a.main].info.name.clone() } else { "" }}\n"
+    for c in a.cams { out.push("cam\t${c.info.name}\t${if c.hidden { "1" } else { "0" }}\t${c.nick}\n") }
+    out
+}
+
+pub fn recall(mut a: App, kept: str) {
+    for line in kept.split("\n") {
+        if line == "panel 0" { a.panel = false }
+        if line == "shape even" { a.shape = .Even }
+        if line == "shape large" { a.shape = .Large }
+        for i in 0..a.cams.len() {
+            if line == "main ${a.cams[i].info.name}" { a.main = i }
+            let head = "cam\t${a.cams[i].info.name}\t"
+            if !line.starts_with(head) { continue }
+            let rest = line[head.len()..line.len()]
+            a.cams[i].hidden = rest.starts_with("1")
+            if rest.len() > 2 { a.cams[i].nick = "${rest[2..rest.len()]}" }
+        }
+    }
+    if a.cams.len() > 0 && shown(a).len() == 0 { a.cams[0].hidden = false }
+}

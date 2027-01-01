@@ -11,7 +11,7 @@ labels: bug
 ## Environment
 
 - App version:
-- Platform (Android/iOS) and OS version:
+- macOS version and Mac model:
 - Frigate version:
 - Camera codec/resolution (if video-related):
 - Connection (LAN / Tailscale / WireGuard / proxy):
