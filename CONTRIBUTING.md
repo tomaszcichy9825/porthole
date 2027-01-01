@@ -15,7 +15,7 @@ Conventional Commits (`feat:`, `fix:`, `chore:`, `docs:`, ...). Subject line 50 
 
 ## Releases
 
-Releases are cut with `make release V=X.Y.Z` (tags `vX.Y.Z` on `main`). The tag triggers a workflow that builds the Mac app and attaches it to a GitHub release.
+Releases are cut with `make release V=X.Y.Z` (tags `vX.Y.Z` on `main`). The tag triggers a workflow that builds, signs and notarises the Mac app and attaches it to a GitHub release as a disk image. The secrets it needs are listed in `.github/workflows/release.yml`.
 
 ## Licence
 

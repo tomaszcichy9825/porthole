@@ -17,7 +17,17 @@
 
 Drag the timeline and every camera follows, without the browser's stutter. Live and recordings share one window and one timeline, and a list beside them shows what happened that day.
 
-**Status: pre-alpha.** Build it yourself for now.
+![Porthole with three cameras, the activity list and the timeline](assets/screenshot.png)
+
+<p align="center"><sub>Shown with generated test footage.</sub></p>
+
+**Status: pre-alpha.** It works, and things will still change.
+
+## Install
+
+Needs macOS 15 or later on Apple silicon, and a Frigate server.
+
+Download the disk image from [Releases](https://github.com/tomaszcichy9825/porthole/releases), open it and drag Porthole to Applications. Or build it yourself: see [Development](#development).
 
 ## Using it
 
@@ -59,10 +69,13 @@ Needs macOS 15 or later on Apple silicon, Xcode's command line tools, and [Blood
 
 ```sh
 make run        # build and open the app
+make install    # build it and put it in /Applications
 make test       # unit tests
 make mock       # a fake Frigate with generated footage on localhost:5055
 make selfcheck  # drive the app against `make mock` and check every picture
 ```
+
+`make app` signs with your Developer ID certificate if your keychain has one. Without one it signs ad hoc, and macOS asks again for Keychain access after every rebuild.
 
 ## Support
 

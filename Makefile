@@ -2,9 +2,9 @@
 BLOOD ?= $(shell command -v blood || echo $(HOME)/.blood/bin/blood)
 APP := desktop/build/Porthole.app
 MOCK := http://localhost:5055
-# Ad-hoc by default. macOS then asks again for Keychain access after each rebuild; pass
-# IDENTITY="Apple Development: ..." to avoid that.
-IDENTITY ?= -
+# Your Developer ID certificate if the keychain has one, otherwise ad-hoc. After an ad-hoc rebuild
+# macOS asks again for Keychain access.
+IDENTITY ?= $(or $(shell security find-identity -v -p codesigning 2>/dev/null | awk '/Developer ID Application/ {print $$2; exit}'),-)
 
 .PHONY: help app icon run install test selfcheck logincheck mock release
 
@@ -16,7 +16,7 @@ app: ## Build desktop/build/Porthole.app
 	cd desktop && $(BLOOD) build porthole.main.main -o build/Porthole.app/Contents/MacOS/Porthole
 	cp desktop/Info.plist $(APP)/Contents/Info.plist
 	cp desktop/icon.icns $(APP)/Contents/Resources/icon.icns
-	codesign --force --sign "$(IDENTITY)" $(APP)
+	codesign --force --options runtime $(if $(filter -,$(IDENTITY)),,--timestamp) --sign "$(IDENTITY)" $(APP)
 
 icon: ## Make desktop/icon.icns from assets/brand/icon.svg
 	rm -rf desktop/build/icon.iconset && mkdir -p desktop/build/icon.iconset
@@ -27,6 +27,7 @@ run: app ## Build and open the app
 	open $(APP)
 
 install: app ## Copy the app to /Applications
+	@! pgrep -qf '^/Applications/Porthole.app/' || (echo "Porthole is running from /Applications. Quit it first." && exit 1)
 	rm -rf /Applications/Porthole.app
 	cp -R $(APP) /Applications/Porthole.app
 
