@@ -1,0 +1,654 @@
+/// Draws the window. Every region is given its size in points from the sizes in `porthole.app.blood`, and
+/// every text either gets exactly the room it measures or a fixed room that it is cut to, so that
+/// nothing can push anything else off screen.
+namespace porthole.view
+
+priv fn font(pt: f32, face: u8) -> ui.Font { ui.Font.sized(pt, face) }
+
+/// Room for exactly one line, so that long text is cut rather than wrapped.
+priv fn line(f: ui.Font) -> ui.Sizing { .Fixed { pt: std.f32.ceil(f.size_pt * 1.37) } }
+
+/// Text that takes the room it needs.
+priv fn txt(mut v: ui.View<porthole.app.Msg>, key: str, s: str, f: ui.Font, c: u32) {
+    let w = std.f32.ceil(v.measure_text(s, f)) + 1.0
+    v.text_box(key, s, .Fixed { pt: w }, line(f), v.style(ui.Style { color: .Some(porthole.look.ink(c)), font: f }))
+}
+
+/// Text that is cut to `w`.
+priv fn cut(mut v: ui.View<porthole.app.Msg>, key: str, s: str, w: f32, f: ui.Font, c: u32) {
+    v.text_box(key, s, .Fixed { pt: std.f32.max(w, 1.0) }, line(f), v.style(ui.Style { color: .Some(porthole.look.ink(c)), font: f }))
+}
+
+priv fn fixed(pt: f32) -> ui.Sizing { .Fixed { pt: std.f32.max(pt, 0.0) } }
+
+priv fn plain(c: u32) -> ui.Style { ui.Style { bg: .Some(porthole.look.ink(c)) } }
+
+priv fn clear(rgb: u32, alpha: f32) -> Option<ui.Color> { .Some(ui.Color.from_rgb(rgb, alpha)) }
+
+/// The look of anything that can be pressed.
+priv fn press(mut v: ui.View<porthole.app.Msg>, on: bool, radius: f32) -> ui.StyleId {
+    v.style(ui.Style {
+        radius
+        bg: clear(porthole.look.LIFT, if on { 1.0 } else { 0.0 })
+        hover_bg: clear(if on { 0x444444 } else { porthole.look.HOVER }, 1.0)
+        pressed_bg: clear(porthole.look.LIFT, 1.0)
+    })
+}
+
+priv fn glyph(mut v: ui.View<porthole.app.Msg>, symbol: str, pt: f32, c: u32) {
+    v.icon("i", symbol, ui.Size { w: pt + 3.0, h: pt + 3.0 }, ui.IconSpec { weight: 1u8, pt_size: pt, tint: .Color { color: porthole.look.ink(c) } })
+}
+
+/// A round button.
+priv fn icon(mut v: ui.View<porthole.app.Msg>, key: str, symbol: str, label: str, d: f32, on: bool, move msg: porthole.app.Msg) {
+    v.row(key, ui.Box { w: fixed(d), h: fixed(d), align: .Center, justify: .Center, style: press(mut v, on, d / 2.0) }) { v =>
+        glyph(mut v, symbol, if d < 27.0 { 11.0 } else { 14.0 }, porthole.look.WHITE)
+    }
+    v.describe_label(label)
+    v.on_click(msg)
+}
+
+priv fn word(mut v: ui.View<porthole.app.Msg>, key: str, label: str, w: f32, on: bool, move msg: porthole.app.Msg) {
+    v.row(key, ui.Box { w: fixed(w), h: fixed(28.0), align: .Center, justify: .Center, style: press(mut v, on, 14.0) }) { v =>
+        txt(mut v, "t", label, font(12.5, porthole.look.MID), if on { porthole.look.WHITE } else { porthole.look.GREY })
+    }
+    v.describe_label(label)
+    v.on_click(msg)
+}
+
+/// A filter, or an action in a sheet: white when it is the chosen one.
+priv fn pill(mut v: ui.View<porthole.app.Msg>, key: str, label: str, w: f32, on: bool, move msg: porthole.app.Msg) {
+    let st = v.style(ui.Style {
+        radius: 14.0
+        bg: clear(if on { porthole.look.WHITE } else { porthole.look.HOVER }, 1.0)
+        hover_bg: clear(if on { 0xFFFFFF } else { porthole.look.LIFT }, 1.0)
+    })
+    v.row(key, ui.Box { w: fixed(w), h: fixed(28.0), align: .Center, justify: .Center, style: st }) { v =>
+        txt(mut v, "t", label, font(12.5, porthole.look.MID), if on { porthole.look.BACK } else { porthole.look.WHITE })
+    }
+    v.describe_label(label)
+    v.on_click(msg)
+}
+
+/// A group of choices of which one is taken.
+priv fn group(mut v: ui.View<porthole.app.Msg>, key: str, choices: Vec<(str, f32, bool, porthole.app.Msg)>) {
+    v.row(key, ui.Box { w: .Hug, h: fixed(32.0), align: .Center, style: v.style(ui.Style { bg: clear(porthole.look.CARD, 1.0), radius: 16.0 }), pad: ui.Insets.xy(2.0, 2.0) }) { v =>
+        for c in choices { word(mut v, c.0, c.0, c.1, c.2, c.3.clone()) }
+    }
+}
+
+pub fn draw(a: porthole.app.App, mut v: ui.View<porthole.app.Msg>) {
+    keys(a, mut v)
+    v.stack("root", ui.Box { h: .Fill, style: v.style(plain(porthole.look.BACK)) }) { v =>
+        if a.phase is .Ready && a.cams.len() > 0 {
+            v.col("window", ui.Box { h: .Fill }) { v =>
+                top(a, mut v)
+                let (w, h) = porthole.app.stage(a)
+                v.row("middle", ui.Box { h: fixed(h), pad: ui.Insets.xy(porthole.app.EDGE, 0.0) }) { v =>
+                    v.stack("stage", ui.Box { w: fixed(w), h: fixed(h) }) { v =>
+                        pictures(a, w, h, mut v)
+                        toast(a, w, h, mut v)
+                    }
+                    if porthole.app.panel_open(a) { panel(a, h, mut v) }
+                }
+                bar(a, mut v)
+                timeline(a, mut v)
+            }
+            if a.pop is .Some(p) { popover(a, p, mut v) }
+        } else { hello(a, mut v) }
+    }
+}
+
+priv fn keys(a: porthole.app.App, mut v: ui.View<porthole.app.Msg>) {
+    v.key(ui.KeyIn.Escape, ui.Mods {}, .Back)
+    v.key(ui.KeyIn.Char { ch: 44u32 }, ui.Mods { cmd: true }, .Login)
+    // A letter typed into a camera's name must not also be a command.
+    if a.pop is .Some(.View) { return }
+    v.key(ui.KeyIn.Space, ui.Mods {}, .Toggle)
+    v.key(ui.KeyIn.Left, ui.Mods {}, .Step(-10.0))
+    v.key(ui.KeyIn.Right, ui.Mods {}, .Step(10.0))
+    v.key(ui.KeyIn.Left, ui.Mods { shift: true }, .Step(-60.0))
+    v.key(ui.KeyIn.Right, ui.Mods { shift: true }, .Step(60.0))
+    v.key(ui.KeyIn.Up, ui.Mods {}, .Zoom(0.5))
+    v.key(ui.KeyIn.Down, ui.Mods {}, .Zoom(2.0))
+    let letters: Vec<(u32, porthole.app.Msg)> = [
+        (108u32, .Live), (91u32, .Event(false)), (93u32, .Event(true)), (97u32, .Panel), (100u32, .Open(.Date))
+        (118u32, .Open(.View)), (115u32, .Frame), (99u32, .Open(.Save)), (102u32, .Full), (104u32, .Open(.Help)), (109u32, .Sound)
+    ]
+    for l in letters { v.key(ui.KeyIn.Char { ch: l.0 }, ui.Mods {}, l.1.clone()) }
+    for i in 0..std.num.min(a.cams.len(), 9) { v.key(ui.KeyIn.Char { ch: 49u32 + i.to_u32() }, ui.Mods {}, .Focus(i)) }
+}
+
+/// The logo: a round window with the playhead in it, the recorded part bright.
+priv fn mark(mut v: ui.View<porthole.app.Msg>, d: f32) {
+    let x = std.f32.round(d * 0.66)
+    let line = std.f32.round(d * 0.08)
+    let slot = line * 3.0
+    v.stack("mark", ui.Box { w: fixed(d), h: fixed(d) }) { v =>
+        v.row("disc", ui.Box { w: fixed(d), h: fixed(d), style: v.style(ui.Style { radius: d / 2.0, clip_children: true }) }) { v =>
+            v.rect("past", ui.Box { w: fixed(x - slot / 2.0), h: fixed(d), style: v.style(plain(porthole.look.WHITE)) })
+            v.spacer("slot", fixed(slot), fixed(d))
+            v.rect("next", ui.Box { w: fixed(d - x - slot / 2.0), h: fixed(d), style: v.style(plain(porthole.look.FAINT)) })
+        }
+        v.row("line", ui.Box { w: fixed(d), h: fixed(d), pad: ui.Insets { left: x - line / 2.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { v =>
+            v.rect("head", ui.Box { w: fixed(line), h: fixed(d), style: v.style(ui.Style { bg: clear(porthole.look.ACCENT, 1.0), radius: line / 2.0 }) })
+        }
+    }
+}
+
+priv fn hello(a: porthole.app.App, mut v: ui.View<porthole.app.Msg>) {
+    v.col("hello", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 14.0 }) { v =>
+        mark(mut v, 84.0)
+        txt(mut v, "name", "Porthole", font(30.0, porthole.look.STRONG), porthole.look.WHITE)
+        txt(mut v, "note", if a.note == "" { "Watch your Frigate cameras" } else { a.note.clone() }, font(14.0, porthole.look.TEXT), porthole.look.GREY)
+        if !(a.phase is .Connecting) {
+            v.row("go", ui.Box { w: fixed(190.0), h: fixed(40.0), align: .Center, justify: .Center, style: v.style(ui.Style { radius: 20.0, bg: clear(porthole.look.WHITE, 1.0), hover_bg: clear(0xFFFFFF, 0.85) }) }) { v =>
+                txt(mut v, "t", "Connect to Frigate", font(14.0, porthole.look.STRONG), porthole.look.BACK)
+            }
+            v.describe_label("Connect to Frigate")
+            v.on_click(.Login)
+        }
+    }
+}
+
+// ---- top -------------------------------------------------------------------------------------
+
+priv fn top(a: porthole.app.App, mut v: ui.View<porthole.app.Msg>) {
+    v.row("top", ui.Box { h: fixed(porthole.app.TOP), align: .Center, gap: 2.0, pad: ui.Insets { left: 88.0, top: 0.0, right: porthole.app.EDGE, bottom: 0.0 } }) { v =>
+        if a.focus is .Some(_) {
+            v.row("all", ui.Box { w: fixed(112.0), h: fixed(28.0), align: .Center, justify: .Center, gap: 5.0, style: press(mut v, false, 14.0) }) { v =>
+                glyph(mut v, "square.grid.2x2.fill", 11.0, porthole.look.WHITE)
+                txt(mut v, "t", "All cameras", font(12.5, porthole.look.MID), porthole.look.WHITE)
+            }
+            v.describe_label("All cameras")
+            v.on_click(.Focus(a.focus ?? 0))
+        }
+        icon(mut v, "before", "chevron.left", "Previous day", 26.0, false, .Day(porthole.timeline.day_number(a.t, a.utc_offset) - 1))
+        v.row("date", ui.Box { w: fixed(184.0), h: fixed(28.0), align: .Center, justify: .Center, style: press(mut v, a.pop == .Some(.Date), 14.0) }) { v =>
+            txt(mut v, "t", porthole.timeline.day(a.t, a.utc_offset), font(13.5, porthole.look.STRONG), porthole.look.WHITE)
+        }
+        v.describe_label("Choose a day")
+        v.on_click(.Open(.Date))
+        icon(mut v, "after", "chevron.right", "Next day", 26.0, false, .Day(porthole.timeline.day_number(a.t, a.utc_offset) + 1))
+        v.spacer("gap", .Fill, fixed(1.0))
+        // What the button under the pointer does, or what is wrong, in one place that never moves.
+        let hints: Vec<(str, str)> = [
+            ("view", "Cameras and layout (V)"), ("frame", "Save picture (S)"), ("clip", "Save clip (C)")
+            ("panel", "Activity list (A)"), ("full", "Full screen (F)"), ("help", "Shortcuts and server (H)")
+        ]
+        let hint = a.note.clone()
+        for h in hints { if v.is_hovered(v.scope_id().child(h.0)) { hint = h.1.clone() } }
+        if hint != "" {
+            let f = font(12.0, porthole.look.TEXT)
+            let w = std.f32.min(std.f32.ceil(v.measure_text(hint, f)) + 1.0, 170.0)
+            cut(mut v, "hint", hint, w, f, if hint == a.note { porthole.look.ACCENT } else { porthole.look.GREY })
+            v.spacer("after-hint", fixed(8.0), fixed(1.0))
+        }
+        icon(mut v, "view", "square.grid.2x2", "Cameras and layout", 32.0, a.pop == .Some(.View), .Open(.View))
+        icon(mut v, "frame", "camera", "Save picture", 32.0, false, .Frame)
+        icon(mut v, "clip", "scissors", "Save clip", 32.0, a.pop == .Some(.Save), .Open(.Save))
+        icon(mut v, "panel", "sidebar.right", "Activity list", 32.0, porthole.app.panel_open(a), .Panel)
+        icon(mut v, "full", "arrow.up.left.and.arrow.down.right", "Full screen", 32.0, false, .Full)
+        icon(mut v, "help", "gearshape", "Shortcuts and server", 32.0, a.pop == .Some(.Help), .Open(.Help))
+    }
+}
+
+// ---- pictures --------------------------------------------------------------------------------
+
+priv fn pictures(a: porthole.app.App, w: f32, h: f32, mut v: ui.View<porthole.app.Msg>) {
+    let all = porthole.app.shown(a)
+    let n = all.len()
+    v.col("pictures", ui.Box { w: fixed(w), h: fixed(h), align: .Center, justify: .Center, gap: porthole.app.GAP }) { v =>
+        if porthole.app.large(a) {
+            let (big, small, cols) = porthole.app.beside(n, w, h)
+            let first = if all.contains(a.main) { a.main } else { all[0] }
+            v.row("beside", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: porthole.app.GAP }) { v =>
+                tile(a, first, big, big * 9.0 / 16.0, mut v)
+                let rest: Vec<u64> = []
+                for i in all { if i != first { rest.push(i) } }
+                v.col("rest", ui.Box { w: .Hug, h: .Hug, gap: porthole.app.GAP }) { v =>
+                    for r in 0..(rest.len() + cols - 1) / cols {
+                        v.row_at("r", r, ui.Box { w: .Hug, h: .Hug, gap: porthole.app.GAP }) { v =>
+                            for k in r * cols..std.num.min((r + 1) * cols, rest.len()) { tile(a, rest[k], small, small * 9.0 / 16.0, mut v) }
+                        }
+                    }
+                }
+            }
+            return
+        }
+        let (cols, rows, tw, th) = if a.focus is .Some(_) { (1u64, 1u64, w, h) } else { porthole.app.grid(n, w, h) }
+        for r in 0..rows {
+            v.row_at("r", r, ui.Box { w: .Hug, h: fixed(th), gap: porthole.app.GAP }) { v =>
+                for c in 0..cols { if r * cols + c < n { tile(a, all[r * cols + c], tw, th, mut v) } }
+            }
+        }
+    }
+}
+
+priv fn dot(mut v: ui.View<porthole.app.Msg>, key: str, c: u32) {
+    v.rect(key, ui.Box { w: fixed(7.0), h: fixed(7.0), style: v.style(ui.Style { bg: clear(c, 1.0), radius: 3.5 }) })
+}
+
+priv fn tile(a: porthole.app.App, i: u64, w: f32, h: f32, mut v: ui.View<porthole.app.Msg>) {
+    let c = a.cams[i]
+    let iw = std.f32.min(w, h * c.info.aspect)
+    let ih = iw / c.info.aspect
+    // A magnified picture may use the whole stage; otherwise the frame is exactly the picture.
+    let (fw, fh) = if a.lens.by > 1.0 { (w, h) } else { (iw, ih) }
+    let small = iw < 200.0
+    v.col_at("cam", i, ui.Box { w: fixed(w), h: fixed(h), align: .Center, justify: .Center }) { v =>
+        v.stack("frame", ui.Box { w: fixed(fw), h: fixed(fh), style: v.style(ui.Style { clip_children: true, radius: if small { 8.0 } else { 12.0 }, bg: clear(porthole.look.CARD, 1.0) }) }) { v =>
+            if c.picture {
+                v.col("fit", ui.Box { h: .Fill, align: .Center, justify: .Center }) { v =>
+                    let st = v.style(ui.Style { scale: a.lens.by.to_f32(), anchor_x: a.lens.x.to_f32(), anchor_y: a.lens.y.to_f32(), transition: .Snap })
+                    v.image_styled("img", ui.Size { w: iw, h: ih }, ui.ImageId.external(ui.ExternalSlot { raw: (i + 1).to_u32() }), st)
+                }
+            }
+            let gap = !a.live && porthole.app.known_at(a, a.t) && a.t < a.now - 30.0 && !porthole.timeline.recorded_at(c.segs, a.t)
+            let lost = a.live && !c.live_open
+            if gap || lost || !c.picture {
+                v.col("gap", ui.Box { h: .Fill, align: .Center, justify: .Center, style: v.style(ui.Style { bg: clear(porthole.look.CARD, 0.85) }) }) { v =>
+                    let why = if gap { "No recording at this time" } else if lost { "Reconnecting" } else { "Loading" }
+                    cut(mut v, "t", why, std.f32.min(std.f32.ceil(v.measure_text(why, font(13.0, porthole.look.MID))) + 1.0, fw - 12.0), font(13.0, porthole.look.MID), porthole.look.GREY)
+                }
+            }
+            // Dark enough behind the name to read it over any picture. Bottom left, because cameras
+            // print their own clock along the top.
+            let inset: f32 = if small { 5.0 } else { 10.0 }
+            v.col("names", ui.Box { h: .Fill, justify: .End, pad: ui.Insets.all(inset) }) { v =>
+                let f = font(if small { 10.5 } else { 12.5 }, porthole.look.MID)
+                let name = porthole.app.title(c)
+                let wide = std.f32.min(std.f32.ceil(v.measure_text(name, f)) + 1.0, std.f32.max(iw - 50.0, 20.0))
+                let tall: f32 = if small { 18.0 } else { 26.0 }
+                v.row("plate", ui.Box { w: .Hug, h: fixed(tall), align: .Center, gap: 6.0, style: v.style(ui.Style { bg: clear(0x000000, 0.62), radius: tall / 2.0 }), pad: ui.Insets.xy(if small { 7.0 } else { 11.0 }, 0.0) }) { v =>
+                    if a.live && !lost { dot(mut v, "live", porthole.look.ACCENT) }
+                    cut(mut v, "name", name, wide, f, porthole.look.WHITE)
+                    if porthole.app.event_at(c, a.t, a.now) is .Some(what) {
+                        if iw > 260.0 {
+                            dot(mut v, "kind", porthole.look.kind(what))
+                            txt(mut v, "what", porthole.look.words(what), f, porthole.look.kind(what))
+                        }
+                    }
+                }
+            }
+        }
+    }
+    v.describe_label(porthole.app.title(c))
+    if a.focus is .None { v.on_click(.Focus(i)); return }
+    v.on_input { move e =>
+        let x = (e.x / std.f32.max(e.rect.w, 1.0)).to_f64()
+        let y = (e.y / std.f32.max(e.rect.h, 1.0)).to_f64()
+        match e.kind {
+            .Down { button, clicks: _ } => if button is .Left { .Send(.Press(x, y)) } else { .Pass }
+            .Move => .Send(.Slide(x, y))
+            .Up { button: _ } => .Send(.Release)
+            .Cancel => .Send(.Release)
+            .Leave => .Send(.Away)
+            .Wheel { dx: _, dy, precise } => .Send(.Magnify(x, y, std.f64.exp(-dy.to_f64() * (if precise { 0.01 } else { 0.15 }))))
+            _ => .Pass
+        }
+    }
+}
+
+priv fn toast(a: porthole.app.App, w: f32, h: f32, mut v: ui.View<porthole.app.Msg>) {
+    if a.toast == "" { return }
+    v.col("toast", ui.Box { w: fixed(w), h: fixed(h), align: .Center, justify: .End, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 16.0 } }) { v =>
+        v.row("plate", ui.Box { w: .Hug, h: fixed(38.0), align: .Center, gap: 10.0, pad: ui.Insets.xy(14.0, 0.0), style: v.style(ui.Style { bg: .Some(porthole.look.ink(porthole.look.WHITE)), radius: 19.0, shadow_blur: 20.0, shadow_dy: 6.0, shadow_alpha: 0.4 }) }) { v =>
+            txt(mut v, "t", a.toast, font(13.0, porthole.look.STRONG), porthole.look.BACK)
+            if a.saved {
+                v.row("show", ui.Box { w: .Hug, h: fixed(26.0), align: .Center, pad: ui.Insets.xy(9.0, 0.0), style: v.style(ui.Style { radius: 13.0, bg: .Some(porthole.look.ink(porthole.look.BACK)), hover_bg: .Some(porthole.look.ink(porthole.look.LIFT)) }) }) { v =>
+                    txt(mut v, "t", "Show in Finder", font(12.0, porthole.look.STRONG), porthole.look.WHITE)
+                }
+                v.describe_label("Show in Finder")
+                v.on_click(.Reveal)
+            }
+        }
+    }
+}
+
+// ---- activity --------------------------------------------------------------------------------
+
+pub const ROW: f32 = 74.0
+pub const THUMB_SLOT: u64 = 17
+pub const THUMBS: u64 = 40
+/// Height of the heading, and of each line of filter buttons.
+const HEAD: f32 = 42.0
+const CHIPS: f32 = 34.0
+
+pub fn list_id() -> ui.Id { ui.key("root").child("window").child("middle").child("panel").child("list") }
+
+/// Filter buttons, broken into lines that fit.
+priv fn chip_lines(a: porthole.app.App, mut v: ui.View<porthole.app.Msg>) -> Vec<Vec<(str, f32)>> {
+    let names = porthole.app.labels(a)
+    if names.len() < 2 { return [] }
+    let lines: Vec<Vec<(str, f32)>> = [[("", 44.0)]]
+    let x: f32 = 50.0
+    for n in names {
+        let w = std.f32.min(std.f32.ceil(v.measure_text(porthole.look.words(n), font(12.5, porthole.look.MID))) + 24.0, porthole.app.PANEL - 24.0)
+        if x + w + 6.0 > porthole.app.PANEL - 20.0 { lines.push([]); x = 0.0 }
+        let last = lines.len() - 1
+        lines[last].push((n.clone(), w))
+        x += w + 6.0
+    }
+    lines
+}
+
+/// First and one past the last row in view.
+pub fn rows(a: porthole.app.App, n: u64, h: f32) -> (u64, u64) {
+    let from = std.num.min((std.f32.max(a.scroll, 0.0) / ROW).to_u64(), n)
+    (from, std.num.min(from + (h / ROW).to_u64() + 2, n))
+}
+
+priv fn panel(a: porthole.app.App, h: f32, mut v: ui.View<porthole.app.Msg>) {
+    let found = porthole.app.listed(a)
+    v.col("panel", ui.Box { w: fixed(porthole.app.PANEL), h: fixed(h), pad: ui.Insets { left: porthole.app.EDGE, top: 0.0, right: 0.0, bottom: 0.0 } }) { v =>
+        v.row("head", ui.Box { h: fixed(HEAD), align: .Center, justify: .SpaceBetween, pad: ui.Insets.xy(8.0, 0.0) }) { v =>
+            txt(mut v, "t", "Activity", font(17.0, porthole.look.STRONG), porthole.look.WHITE)
+            if found.len() > 0 { txt(mut v, "n", "${found.len()}", font(13.0, porthole.look.NUM), porthole.look.GREY) }
+        }
+        let lines = chip_lines(a, mut v)
+        for k in 0..lines.len() {
+            v.row_at("chips", k, ui.Box { h: fixed(CHIPS), gap: 6.0, pad: ui.Insets.xy(6.0, 0.0) }) { v =>
+                for c in lines[k] { pill(mut v, "f${c.0}", if c.0 == "" { "All" } else { porthole.look.words(c.0) }, c.1, a.filter == c.0, .Filter(c.0.clone())) }
+            }
+        }
+        let left = std.f32.max(h - HEAD - lines.len().to_f32() * CHIPS, 1.0)
+        if found.len() == 0 {
+            v.col("none", ui.Box { h: fixed(left), pad: ui.Insets.xy(8.0, 4.0) }) { v =>
+                let why = if !porthole.app.known_at(a, a.t) { "Loading this day" } else { "Nothing moved on this day" }
+                txt(mut v, "t", why, font(13.0, porthole.look.TEXT), porthole.look.GREY)
+            }
+            return
+        }
+        let (from, to) = rows(a, found.len(), left)
+        v.scroll("list", ui.Box { h: fixed(left) }) { v =>
+            v.spacer("above", .Fill, fixed(from.to_f32() * ROW))
+            for k in from..to { entry(a, found[k], k, mut v) }
+            v.spacer("below", .Fill, fixed((found.len() - to).to_f32() * ROW))
+        }
+    }
+}
+
+/// Tells one item's picture from every other's.
+pub fn thumb_key(e: porthole.app.Item) -> u64 { e.cam << 40 | e.peak.to_u64() }
+
+priv fn entry(a: porthole.app.App, at: u64, k: u64, mut v: ui.View<porthole.app.Msg>) {
+    let e = a.items[at]
+    let here = !a.live && a.t >= e.start - 1.0 && a.t <= e.end + 1.0
+    let st = v.style(ui.Style { radius: 12.0, bg: clear(porthole.look.HOVER, if here { 1.0 } else { 0.0 }), hover_bg: clear(if here { porthole.look.HOVER } else { porthole.look.CARD }, 1.0) })
+    v.row_at("e", k, ui.Box { h: fixed(ROW), align: .Center, gap: 12.0, style: st, pad: ui.Insets.xy(8.0, 0.0) }) { v =>
+        let slot = k % THUMBS
+        if slot < a.thumbs.len() && a.thumbs[slot] == thumb_key(e) {
+            v.stack("pic", ui.Box { w: fixed(103.0), h: fixed(58.0), style: v.style(ui.Style { radius: 8.0, clip_children: true }) }) { v =>
+                v.image("img", ui.Size { w: 103.0, h: 58.0 }, ui.ImageId.external(ui.ExternalSlot { raw: (THUMB_SLOT + slot).to_u32() }))
+            }
+        } else { v.rect("pic", ui.Box { w: fixed(103.0), h: fixed(58.0), style: v.style(ui.Style { bg: clear(porthole.look.CARD, 1.0), radius: 8.0 }) }) }
+        let room = porthole.app.PANEL - porthole.app.EDGE - 16.0 - 103.0 - 12.0
+        v.col("words", ui.Box { w: fixed(room), h: .Hug, gap: 1.0 }) { v =>
+            v.row("what", ui.Box { h: .Hug, align: .Center, gap: 7.0 }) { v =>
+                dot(mut v, "kind", porthole.look.kind(e.label))
+                cut(mut v, "t", porthole.look.words(e.label), room - 14.0, font(13.0, porthole.look.STRONG), porthole.look.WHITE)
+            }
+            cut(mut v, "cam", porthole.app.title(a.cams[e.cam]), room, font(12.0, porthole.look.TEXT), porthole.look.GREY)
+            cut(mut v, "when", "${porthole.timeline.clock(e.start, a.utc_offset, true)}  ${lasting(e.end - e.start)}", room, font(12.0, porthole.look.NUM), porthole.look.GREY)
+        }
+    }
+    v.describe_label("${porthole.look.words(e.label)}, ${porthole.app.title(a.cams[e.cam])}, ${porthole.timeline.clock(e.start, a.utc_offset, true)}")
+    v.on_click(.Goto(e.start))
+}
+
+/// `45 s`, `3 min`, `2 h`.
+pub fn lasting(secs: f64) -> str {
+    let s = std.f64.round(std.f64.max(secs, 1.0)).to_i64()
+    if s < 90 { "$s s" } else if s < 5400 { "${(s + 30) / 60} min" } else if s < 172800 { "${(s + 1800) / 3600} h" } else { "${(s + 43200) / 86400} days" }
+}
+
+// ---- controls and timeline -------------------------------------------------------------------
+
+priv fn bar(a: porthole.app.App, mut v: ui.View<porthole.app.Msg>) {
+    // Equal sides keep the play button in the middle of the window.
+    let side = (a.w - porthole.app.EDGE * 2.0 - 208.0) / 2.0
+    v.row("bar", ui.Box { h: fixed(porthole.app.BAR), align: .Center, pad: ui.Insets.xy(porthole.app.EDGE, 0.0) }) { v =>
+        v.row("time", ui.Box { w: fixed(side), h: .Fill, align: .Center, pad: ui.Insets.xy(4.0, 0.0) }) { v =>
+            txt(mut v, "t", porthole.timeline.clock(a.t, a.utc_offset, true), font(28.0, porthole.look.NUM), porthole.look.WHITE)
+        }
+        v.row("play", ui.Box { w: fixed(208.0), h: .Fill, align: .Center, justify: .Center, gap: 6.0 }) { v =>
+            icon(mut v, "prev", "backward.end.fill", "Previous activity", 34.0, false, .Event(false))
+            icon(mut v, "back", "gobackward.10", "Back 10 seconds", 34.0, false, .Step(-10.0))
+            let going = a.playing || a.live
+            v.row("go", ui.Box { w: fixed(44.0), h: fixed(44.0), align: .Center, justify: .Center, style: v.style(ui.Style { radius: 22.0, bg: clear(porthole.look.WHITE, 1.0), hover_bg: clear(0xD8D8D8, 1.0) }) }) { v =>
+                glyph(mut v, if going { "pause.fill" } else { "play.fill" }, 18.0, porthole.look.BACK)
+            }
+            v.describe_label(if going { "Pause" } else { "Play" })
+            v.on_click(.Toggle)
+            icon(mut v, "on", "goforward.10", "Forward 10 seconds", 34.0, false, .Step(10.0))
+            icon(mut v, "next", "forward.end.fill", "Next activity", 34.0, false, .Event(true))
+        }
+        v.row("more", ui.Box { w: fixed(side), h: .Fill, align: .Center, justify: .End, gap: 8.0 }) { v =>
+            icon(mut v, "sound", if a.sound { "speaker.wave.2.fill" } else { "speaker.slash.fill" }, if a.sound { "Mute recordings" } else { "Hear recordings" }, 32.0, false, .Sound)
+            let speeds: Vec<(str, f32, bool, porthole.app.Msg)> = []
+            for s in [1.0f64, 2.0, 8.0, 60.0] { speeds.push(("${s.to_u64()}×", 36.0, a.speed == s, .Speed(s))) }
+            group(mut v, "speed", speeds)
+            let st = v.style(ui.Style { radius: 16.0, bg: clear(if a.live { porthole.look.LIVE } else { porthole.look.CARD }, 1.0), hover_bg: clear(if a.live { porthole.look.LIVE } else { porthole.look.HOVER }, 1.0) })
+            v.row("live", ui.Box { w: fixed(64.0), h: fixed(32.0), align: .Center, justify: .Center, gap: 6.0, style: st }) { v =>
+                dot(mut v, "d", if a.live { porthole.look.WHITE } else { porthole.look.ACCENT })
+                txt(mut v, "t", "Live", font(12.5, porthole.look.STRONG), porthole.look.WHITE)
+            }
+            v.describe_label("Live")
+            v.on_click(.Live)
+        }
+    }
+}
+
+pub const LANES_SLOT: u32 = 64
+
+priv fn timeline(a: porthole.app.App, mut v: ui.View<porthole.app.Msg>) {
+    let tall = porthole.app.lanes_h(a)
+    let lane = porthole.app.lane_h(a)
+    let w = porthole.app.strip_w(a)
+    v.row("timeline", ui.Box { h: fixed(tall + porthole.app.RULER) }) { v =>
+        v.col("names", ui.Box { w: fixed(porthole.app.GUTTER), h: .Fill }) { v =>
+            for i in porthole.app.shown(a) {
+                v.row_at("n", i, ui.Box { h: fixed(lane), align: .Center, pad: ui.Insets { left: 16.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { v =>
+                    cut(mut v, "t", porthole.app.title(a.cams[i]), porthole.app.GUTTER - 26.0, font(std.f32.min(lane - 3.0, 12.5), porthole.look.MID), porthole.look.GREY)
+                }
+            }
+            v.row("zoom", ui.Box { h: fixed(porthole.app.RULER), align: .Center, justify: .SpaceBetween, pad: ui.Insets { left: 9.0, top: 0.0, right: 10.0, bottom: 0.0 } }) { v =>
+                icon(mut v, "out", "minus", "Show more time", 26.0, false, .Zoom(2.0))
+                txt(mut v, "t", lasting(a.span), font(12.0, porthole.look.NUM), porthole.look.GREY)
+                icon(mut v, "in", "plus", "Show less time", 26.0, false, .Zoom(0.5))
+            }
+        }
+        v.stack("strip", ui.Box { w: fixed(w), h: .Fill, style: v.style(ui.Style { clip_children: true }) }) { v =>
+            v.col("lanes", ui.Box { h: .Fill }) { v =>
+                v.stack("round", ui.Box { w: fixed(w), h: fixed(tall), style: v.style(ui.Style { radius: 8.0, clip_children: true }) }) { v =>
+                    v.image("img", ui.Size { w, h: tall }, ui.ImageId.external(ui.ExternalSlot { raw: LANES_SLOT }))
+                }
+                ruler(a, w, mut v)
+            }
+            if a.hover is .Some(x) { if a.grab is .None { pointer(a, x, w, tall, mut v) } }
+        }
+        v.on_input { move e =>
+            let x = e.x.to_f64()
+            match e.kind {
+                .Down { button, clicks: _ } => if button is .Left { .Send(.Grab(x)) } else { .Pass }
+                .Move => if a.grab is .Some(_) { .Send(.Drag(x)) } else { .Send(.Hover(x)) }
+                .Up { button: _ } => .Send(.Drop(x))
+                .Cancel => .Send(.Drop(x))
+                .Leave => .Send(.Away)
+                .Wheel { dx, dy, precise } => {
+                    let step: f64 = if precise { 1.0 } else { 20.0 }
+                    if e.mods.cmd || e.mods.ctrl { .Send(.Zoom(std.f64.exp(dy.to_f64() * step * 0.008))) } else {
+                        .Send(.Pan((if std.f32.abs(dx) > std.f32.abs(dy) { dx } else { dy }).to_f64() * step))
+                    }
+                }
+                _ => .Pass
+            }
+        }
+    }
+}
+
+/// The time under the pointer, which a click goes to.
+priv fn pointer(a: porthole.app.App, x: f64, w: f32, tall: f32, mut v: ui.View<porthole.app.Msg>) {
+    let at = porthole.app.view_of(a).time_at(x)
+    if at > a.now { return }
+    let wide: f32 = 70.0
+    let left = std.f32.clamp(x.to_f32() - wide / 2.0, 0.0, std.f32.max(w - wide, 0.0))
+    v.row("line", ui.Box { h: fixed(tall), pad: ui.Insets { left: x.to_f32(), top: 0.0, right: 0.0, bottom: 0.0 } }) { v =>
+        v.rect("l", ui.Box { w: fixed(1.0), h: .Fill, style: v.style(plain(porthole.look.WHITE)) })
+    }
+    v.col("chip", ui.Box { h: .Fill, pad: ui.Insets { left, top: tall + 4.0, right: 0.0, bottom: 0.0 } }) { v =>
+        v.row("plate", ui.Box { w: fixed(wide), h: fixed(22.0), align: .Center, justify: .Center, style: v.style(ui.Style { bg: .Some(porthole.look.ink(porthole.look.WHITE)), radius: 11.0 }) }) { v =>
+            txt(mut v, "t", porthole.timeline.clock(at, a.utc_offset, true), font(11.5, porthole.look.NUM), porthole.look.BACK)
+        }
+    }
+}
+
+priv fn ruler(a: porthole.app.App, w: f32, mut v: ui.View<porthole.app.Msg>) {
+    let vw = porthole.app.view_of(a)
+    let step = porthole.timeline.label_step(vw, 72.0)
+    let off = a.utc_offset.to_f64()
+    let wide = step * vw.width / vw.span
+    // The first label whose left edge is on screen.
+    let n = std.f64.ceil((vw.time_at(wide / 2.0) + off) / step)
+    let x = vw.x_of(n * step - off) - wide / 2.0
+    v.row("ruler", ui.Box { w: fixed(w), h: fixed(porthole.app.RULER), align: .Center, style: v.style(ui.Style { clip_children: true }) }) { v =>
+        v.spacer("lead", fixed(x.to_f32()), fixed(1.0))
+        let count = (std.f64.max(vw.width - x, 0.0) / wide).to_u64()
+        for i in 0..count {
+            let at = (n + i.to_f64()) * step - off
+            if at > a.now { break }
+            // Midnight is named by its day, so that several days in a row can be told apart.
+            let s = if step >= 3600.0 && std.f64.rem_euclid(at + off, 86400.0) == 0.0 {
+                let d = porthole.timeline.date_of(porthole.timeline.day_number(at, a.utc_offset))
+                "${d.day} ${porthole.timeline.month_name(d.month)[0..3]}"
+            } else { porthole.timeline.clock(at, a.utc_offset, step < 60.0) }
+            // Gives way to the time under the pointer.
+            let hid = match a.hover { .Some(p) => a.grab is .None && std.f64.abs(vw.x_of(at) - p) < 54.0, .None => false }
+            v.row_at("l", i, ui.Box { w: fixed(wide.to_f32()), h: fixed(16.0), justify: .Center }) { v => if !hid { txt(mut v, "t", s, font(11.5, porthole.look.NUM), porthole.look.GREY) } }
+        }
+    }
+}
+
+// ---- popovers --------------------------------------------------------------------------------
+
+priv fn popover(a: porthole.app.App, p: porthole.app.Pop, mut v: ui.View<porthole.app.Msg>) {
+    let wide: f32 = match p { .Date => 276.0, .View => 300.0, .Save => 268.0, .Help => 340.0 }
+    let right: f32 = match p { .Date => 0.0, .View => 176.0, .Save => 108.0, .Help => 12.0 }
+    let x = if p is .Date { if a.focus is .Some(_) { 204.0 } else { 90.0 } } else { a.w - right - wide }
+    v.stack("pop", ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, blocks_input: true }) }) { v =>
+        // Keys from below do not reach an open sheet: Escape and the sheet's own letter close it.
+        v.key(ui.KeyIn.Escape, ui.Mods {}, .Close)
+        let letter: u32 = match p { .Date => 100, .View => 0, .Save => 99, .Help => 104 }
+        if letter != 0 { v.key(ui.KeyIn.Char { ch: letter }, ui.Mods {}, .Close) }
+        v.rect("away", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x000000, 0.3)) }) })
+        v.on_click(.Close)
+        v.col("place", ui.Box { h: .Hug, pad: ui.Insets { left: x, top: porthole.app.TOP + 4.0, right: 0.0, bottom: 0.0 } }) { v =>
+            let st = v.style(ui.Style { overlay: true, frost: 1.0, bg: clear(0x1E1E1E, 0.82), radius: 16.0, border_w: 1.0, border: clear(0xFFFFFF, 0.12), shadow_blur: 32.0, shadow_dy: 12.0, shadow_alpha: 0.5 })
+            v.col("sheet", ui.Box { w: fixed(wide), h: .Hug, gap: 10.0, style: st, pad: ui.Insets.all(14.0) }) { v =>
+                match p {
+                    .Date => calendar(a, mut v)
+                    .View => cameras(a, wide - 28.0, mut v)
+                    .Save => saving(a, wide - 28.0, mut v)
+                    .Help => help(a, wide - 28.0, mut v)
+                }
+            }
+        }
+    }
+}
+
+priv fn calendar(a: porthole.app.App, mut v: ui.View<porthole.app.Msg>) {
+    let m = a.month
+    let first = porthole.timeline.day_of(m)
+    let count = porthole.timeline.day_of(porthole.timeline.month_step(m, 1)) - first
+    // 1 January 1970 was a Thursday; weeks here begin on Monday.
+    let lead = (first + 3) % 7
+    let today = porthole.timeline.day_number(a.now, a.utc_offset)
+    let chosen = porthole.timeline.day_number(a.t, a.utc_offset)
+    v.row("month", ui.Box { h: fixed(30.0), align: .Center, justify: .SpaceBetween }) { v =>
+        icon(mut v, "before", "chevron.left", "Previous month", 30.0, false, .Month(-1))
+        txt(mut v, "t", "${porthole.timeline.month_name(m.month)} ${m.year}", font(14.0, porthole.look.STRONG), porthole.look.WHITE)
+        icon(mut v, "after", "chevron.right", "Next month", 30.0, false, .Month(1))
+    }
+    for week in 0..(lead + count + 6) / 7 {
+        v.row_at("week", week.to_u64(), ui.Box { h: fixed(32.0), gap: 2.0 }) { v =>
+            for d in 0..7i64 {
+                let n = week * 7 + d - lead
+                if n < 0 || n >= count { v.spacer("d$d", fixed(33.0), fixed(32.0)); continue }
+                let day = first + n
+                let has = day <= today && (a.days.len() == 0 || a.days.contains(day))
+                let st = v.style(ui.Style {
+                    radius: 16.0
+                    bg: .Some(if day == chosen { porthole.look.ink(porthole.look.WHITE) } else { ui.Color.from_rgb(porthole.look.LIFT, if day == today { 0.7 } else { 0.0 }) })
+                    hover_bg: .Some(if day == chosen { porthole.look.ink(porthole.look.WHITE) } else { ui.Color.from_rgb(porthole.look.LIFT, if has { 1.0 } else { 0.0 }) })
+                })
+                v.row("d$d", ui.Box { w: fixed(33.0), h: fixed(32.0), align: .Center, justify: .Center, style: st }) { v =>
+                    txt(mut v, "t", "${n + 1}", font(13.0, porthole.look.NUM), if day == chosen { porthole.look.BACK } else if has { porthole.look.WHITE } else { porthole.look.FAINT })
+                }
+                if has {
+                    v.describe_label("${n + 1} ${porthole.timeline.month_name(m.month)}")
+                    v.on_click(.Day(day))
+                }
+            }
+        }
+    }
+    txt(mut v, "note", "Dim days have no recordings", font(12.0, porthole.look.TEXT), porthole.look.GREY)
+}
+
+priv fn cameras(a: porthole.app.App, w: f32, mut v: ui.View<porthole.app.Msg>) {
+    txt(mut v, "h1", "Layout", font(14.0, porthole.look.STRONG), porthole.look.WHITE)
+    group(mut v, "shape", [("Best fit", 88.0f32, a.shape is .Auto, .Shape(.Auto)), ("Same size", 90.0f32, a.shape is .Even, .Shape(.Even)), ("One large", 90.0f32, a.shape is .Large, .Shape(.Large))])
+    txt(mut v, "h2", "Cameras", font(14.0, porthole.look.STRONG), porthole.look.WHITE)
+    // Scrolls once there are more cameras than the smallest window has room for.
+    let tall = std.f32.min(a.cams.len().to_f32() * 36.0, a.h - porthole.app.TOP - 190.0)
+    v.scroll("cams", ui.Box { h: fixed(tall) }) { v =>
+        for i in 0..a.cams.len() {
+            v.row_at("c", i, ui.Box { h: fixed(36.0), align: .Center, gap: 8.0 }) { v =>
+                icon(mut v, "show", if a.cams[i].hidden { "eye.slash" } else { "eye" }, if a.cams[i].hidden { "Show ${porthole.app.title(a.cams[i])}" } else { "Hide ${porthole.app.title(a.cams[i])}" }, 32.0, !a.cams[i].hidden, .Hide(i))
+                let st = v.style(ui.Style { bg: clear(0x000000, 0.35), radius: 8.0, color: .Some(porthole.look.ink(porthole.look.WHITE)), font: font(13.0, porthole.look.TEXT), pad: ui.Insets.xy(8.0, 0.0) })
+                v.field("name", "Name of ${a.cams[i].info.title}", porthole.app.title(a.cams[i]), ui.FieldSpec { w: fixed(w - 44.0), h: fixed(28.0), style: st }) { move s => .Rename(i, s) }
+            }
+        }
+    }
+}
+
+priv fn saving(a: porthole.app.App, w: f32, mut v: ui.View<porthole.app.Msg>) {
+    txt(mut v, "h", "Save a clip", font(14.0, porthole.look.STRONG), porthole.look.WHITE)
+    let all = porthole.app.shown(a)
+    v.scroll("cams", ui.Box { h: fixed(std.f32.min(all.len().to_f32() * 30.0, a.h - porthole.app.TOP - 190.0)) }) { v => for i in all {
+        v.row_at("c", i, ui.Box { w: fixed(w), h: fixed(30.0), align: .Center, gap: 8.0, pad: ui.Insets.xy(8.0, 0.0), style: press(mut v, a.save_cam == i, 8.0) }) { v =>
+            v.icon("i", if a.save_cam == i { "largecircle.fill.circle" } else { "circle" }, ui.Size { w: 14.0, h: 14.0 }, ui.IconSpec { weight: 2u8, pt_size: 13.0, tint: .Color { color: porthole.look.ink(porthole.look.WHITE) } })
+            cut(mut v, "t", porthole.app.title(a.cams[i]), w - 40.0, font(13.0, porthole.look.TEXT), porthole.look.WHITE)
+        }
+        v.describe_label(porthole.app.title(a.cams[i]))
+        v.on_click(.SaveCam(i))
+    } }
+    txt(mut v, "from", if a.live { "The latest" } else { "Starting at ${porthole.timeline.clock(a.t, a.utc_offset, true)}" }, font(13.0, porthole.look.TEXT), porthole.look.GREY)
+    v.row("long", ui.Box { w: fixed(w), h: fixed(30.0), gap: 4.0 }) { v =>
+        for s in [30.0f64, 60.0, 300.0, 900.0] { pill(mut v, "s${s.to_u64()}", if s < 60.0 { "30 s" } else { "${(s / 60.0).to_u64()} min" }, (w - 12.0) / 4.0, false, .Clip(s)) }
+    }
+    txt(mut v, "where", "Goes to your Downloads folder", font(12.0, porthole.look.TEXT), porthole.look.GREY)
+}
+
+priv fn help(a: porthole.app.App, w: f32, mut v: ui.View<porthole.app.Msg>) {
+    txt(mut v, "h", "Server", font(14.0, porthole.look.STRONG), porthole.look.WHITE)
+    v.row("server", ui.Box { w: fixed(w), h: fixed(30.0), align: .Center, justify: .SpaceBetween }) { v =>
+        cut(mut v, "t", a.server, w - 96.0, font(13.0, porthole.look.TEXT), porthole.look.GREY)
+        pill(mut v, "change", "Change", 80.0, false, .Login)
+    }
+    txt(mut v, "h2", "Shortcuts", font(14.0, porthole.look.STRONG), porthole.look.WHITE)
+    let all: Vec<(str, str)> = [
+        ("Space", "Play or pause"), ("← →", "10 seconds, with ⇧ one minute"), ("[ ]", "Previous or next activity")
+        ("↑ ↓", "Zoom the timeline"), ("L", "Go live"), ("1 to 9", "Enlarge a camera"), ("Esc", "Back to all cameras")
+        ("Scroll", "Magnify an enlarged camera"), ("S", "Save picture"), ("C", "Save clip"), ("D", "Choose a day")
+        ("V", "Cameras and layout"), ("A", "Activity list"), ("M", "Sound of recordings"), ("F", "Full screen")
+    ]
+    v.col("all", ui.Box { w: fixed(w), h: .Hug, gap: 3.0 }) { v =>
+        for k in 0..all.len() {
+            v.row_at("k", k, ui.Box { w: fixed(w), h: fixed(19.0), align: .Center }) { v =>
+                cut(mut v, "key", all[k].0, 72.0, font(13.0, porthole.look.STRONG), porthole.look.WHITE)
+                cut(mut v, "does", all[k].1, w - 72.0, font(13.0, porthole.look.TEXT), porthole.look.GREY)
+            }
+        }
+    }
+}

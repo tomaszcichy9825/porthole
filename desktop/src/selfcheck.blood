@@ -1,0 +1,295 @@
+/// End-to-end check against `tools/mock_frigate.py`, whose pictures carry their own clock: every
+/// step asks for a moment and reads back which moment is on screen.
+///
+///     PORTHOLE_SERVER=http://localhost:5055 build/selfcheck [screenshot folder]
+///     PORTHOLE_SERVER=http://localhost:5055 build/selfcheck hands [screenshot folder]   (leaves one clip in Downloads)
+namespace porthole.selfcheck
+
+bundle Deps = { porthole.rig.Deps, std.sys.Stdio }
+
+/// Seconds between what camera `i` shows and time `t`, within the footage's ten-minute period.
+priv fn off(i: u64, t: f64) -> f64 needs { porthole.media.Media } {
+    let code: u64 = 0
+    for b in 0..10u64 {
+        let px = porthole.media.Media.probe(i, (b.to_f32() + 0.5) / 10.0, 0.02)
+        if (px >> 8) & 255u32 > 128u32 { code += 1u64 << b }
+    }
+    let d = std.f64.rem_euclid(std.f64.floor(t) - code.to_f64(), 600.0)
+    if d > 300.0 { d - 600.0 } else { d }
+}
+
+priv fn say(mut bad: u64, ok: bool, what: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("${if ok { "ok  " } else { "FAIL" }} $what")
+    if !ok { bad += 1 }
+}
+
+/// Runs turns until `done` or for `secs`. Returns how long it took, or nothing if it never was.
+priv fn until(mut r: porthole.rig.Rig, secs: f64, done: |porthole.app.App| -> bool) -> Option<f64> needs { porthole.rig.Deps } {
+    let begin = porthole.media.Media.now()
+    while porthole.media.Media.now() - begin < secs {
+        let _ = porthole.rig.turn(mut r, 4)
+        if done(r.app) { return .Some(porthole.media.Media.now() - begin) }
+    }
+    .None
+}
+
+priv fn all_sharp(a: porthole.app.App) -> bool {
+    for i in 0..a.cams.len() {
+        if porthole.app.visible(a, i) && !a.cams[i].sharp && porthole.timeline.recorded_at(a.cams[i].segs, a.t) { return false }
+    }
+    !porthole.app.moving(a)
+}
+
+priv fn clips_ready(a: porthole.app.App) -> bool {
+    for c in a.cams {
+        let n: u64 = 0
+        for k in c.clips { if k.state is .Ready { n += 1 } }
+        if n < 2 { return false }
+    }
+    a.cams.len() > 0
+}
+
+priv fn ms(s: Option<f64>) -> str { match s { .Some(x) => "${(x * 1000.0).to_u64()} ms", .None => "never" } }
+
+priv fn run(shots: str) -> u8 needs { Deps, std.sys.Env } {
+    let bad: u64 = 0
+    let mode: ui.SurfaceMode = .Standard {}
+    let r = porthole.rig.open(mode, std.sys.Env.var_non_empty("PORTHOLE_SERVER") ?? "http://localhost:5055")
+    // A run that was stopped halfway may have left cameras renamed or hidden.
+    porthole.media.Media.keep_view(std.bytes.of_str("").view_of())
+
+    let live = until(mut r, 10.0) { a => a.cams.len() == 3 && a.cams[0].picture && a.cams[1].picture && a.cams[2].picture }
+    say(mut bad, live is .Some(_), "live pictures on all cameras after ${ms(live)}")
+    let _ = until(mut r, 1.0) { _ => false }
+    for i in 0..3u64 { say(mut bad, std.f64.abs(off(i, r.app.now)) <= 2.0, "live camera $i is ${off(i, r.app.now)} s behind") }
+    if shots != "" { let _ = porthole.rig.screenshot(r, "$shots/live.png") }
+
+    let loaded = until(mut r, 20.0) { a => clips_ready(a) }
+    say(mut bad, loaded is .Some(_), "preview clips ready after ${ms(loaded)}")
+
+    // Three hours back, then a drag across most of an hour and back.
+    let base = std.f64.floor(r.app.now / 3600.0) * 3600.0 - 5400.0
+    porthole.app.go(mut r.app, base)
+    let _ = until(mut r, 0.3) { _ => false }
+    porthole.app.apply(mut r.app, .Grab(640.0))
+    let turns: u64 = 0
+    let late1: u64 = 0
+    let late2: u64 = 0
+    let worst: f64 = 0.0
+    let slow: u64 = 0
+    let begin = porthole.media.Media.now()
+    let last = begin
+    while last - begin < 8.0 {
+        let x = 640.0 + 377.0 * std.f64.sin((last - begin) * 2.2)
+        porthole.app.apply(mut r.app, .Drag(x))
+        let _ = porthole.rig.turn(mut r, 0)
+        let now = porthole.media.Media.now()
+        let took = (now - last) * 1000.0
+        if took > worst { worst = took }
+        if took > 17.5 { slow += 1 }
+        last = now
+        turns += 1
+        // The drag covers about 5,200 seconds of footage a second, so 87 of them are one refresh.
+        let away = std.f64.abs(off(2, r.app.t))
+        if away > 87.0 { late1 += 1 }
+        if away > 174.0 { late2 += 1 }
+    }
+    let fps = turns.to_f64() / (last - begin)
+    say(mut bad, fps >= 60.0 && slow * 100 < turns, "drag: ${std.text.fmt_f64_fixed(fps, 0)} turns a second, worst ${std.text.fmt_f64_fixed(worst, 1)} ms, $slow of $turns over 17.5 ms")
+    say(mut bad, late2 * 100 < turns, "drag: $late1 of $turns pictures over one 60 Hz refresh late, $late2 over two")
+    porthole.app.apply(mut r.app, .Drop(640.0))
+    if shots != "" { let _ = porthole.rig.screenshot(r, "$shots/drag.png") }
+
+    for step in 0..4u64 {
+        porthole.app.go(mut r.app, base + 137.4 + step.to_f64() * 451.0)
+        let sharp = until(mut r, 6.0) { a => all_sharp(a) }
+        say(mut bad, sharp is .Some(_), "full recording shown ${ms(sharp)} after stopping")
+        for i in 0..3u64 {
+            if !porthole.timeline.recorded_at(r.app.cams[i].segs, r.app.t) { continue }
+            say(mut bad, std.f64.abs(off(i, r.app.t)) < 0.5, "camera $i shows the right second (off by ${off(i, r.app.t)})")
+        }
+    }
+    if shots != "" { let _ = porthole.rig.screenshot(r, "$shots/paused.png") }
+
+    // The front door has no footage between 20 and 25 minutes past each hour.
+    porthole.app.go(mut r.app, base - 1800.0 + 1300.0)
+    let _ = until(mut r, 2.0) { a => all_sharp(a) }
+    say(mut bad, !porthole.timeline.recorded_at(r.app.cams[0].segs, r.app.t) && r.app.cams[1].sharp, "a gap on one camera leaves the others alone")
+    if shots != "" { let _ = porthole.rig.screenshot(r, "$shots/gap.png") }
+
+    // Right across the gap, with that camera enlarged: playing jumps over it.
+    porthole.app.apply(mut r.app, .Focus(0))
+    porthole.app.go(mut r.app, base - 1800.0 + 1196.0)
+    let _ = until(mut r, 4.0) { a => all_sharp(a) }
+    porthole.app.apply(mut r.app, .Toggle)
+    let _ = until(mut r, 7.0) { a => a.t > base - 1800.0 + 1502.0 }
+    say(mut bad, r.app.t > base - 1800.0 + 1500.0, "playing steps over a gap")
+    say(mut bad, std.f64.abs(off(0, r.app.t)) <= 1.0, "and the picture after the gap is right (off by ${off(0, r.app.t)})")
+    if shots != "" { let _ = porthole.rig.screenshot(r, "$shots/focus.png") }
+    porthole.app.apply(mut r.app, .Back)
+
+    porthole.app.go(mut r.app, base + 20.0)
+    porthole.app.apply(mut r.app, .Speed(2.0))
+    let _ = until(mut r, 4.0) { a => all_sharp(a) }
+    let t0 = r.app.t
+    let _ = until(mut r, 4.0) { _ => false }
+    let went = r.app.t - t0
+    say(mut bad, went > 7.0 && went < 8.3, "2× covers ${std.text.fmt_f64_fixed(went, 2)} s in 4 s")
+    // As when another window covers this one and macOS slows its drawing.
+    let t1 = r.app.t
+    let began = porthole.media.Media.now()
+    for _ in 0..4u64 {
+        let from = porthole.media.Media.now()
+        while porthole.media.Media.now() - from < 0.5 { }
+        let _ = porthole.rig.turn(mut r, 0)
+    }
+    let should = (porthole.media.Media.now() - began) * 2.0
+    say(mut bad, std.f64.abs(r.app.t - t1 - should) < 0.3, "slow turns do not slow playback (${std.text.fmt_f64_fixed(r.app.t - t1, 2)} of ${std.text.fmt_f64_fixed(should, 2)} s)")
+    for i in 0..3u64 { say(mut bad, std.f64.abs(off(i, r.app.t)) <= 1.0, "camera $i keeps up (off by ${off(i, r.app.t)})") }
+    porthole.app.apply(mut r.app, .Toggle)
+
+    // The current hour has stills only.
+    let recent = std.f64.max(r.app.now - 200.0, std.f64.floor(r.app.now / 3600.0) * 3600.0 + 5.0)
+    porthole.app.apply(mut r.app, .Grab(640.0))
+    porthole.app.go(mut r.app, recent)
+    let _ = until(mut r, 1.0) { _ => false }
+    say(mut bad, std.f64.abs(off(1, r.app.t)) <= 2.0, "current hour while dragging (off by ${off(1, r.app.t)})")
+    porthole.app.apply(mut r.app, .Live)
+    r.app.grab = .None
+    let _ = until(mut r, 3.0) { _ => false }
+    say(mut bad, std.f64.abs(off(1, r.app.now)) <= 2.0, "back to live")
+
+    porthole.rig.close(mut r)
+    std.sys.Stdio.eprintln(if bad == 0 { "all good" } else { "$bad failed" })
+    if bad == 0 { 0 } else { 1 }
+}
+
+priv fn press(mut r: porthole.rig.Rig, x: f32, y: f32) needs { porthole.rig.Deps } {
+    porthole.rig.input(mut r, .Move { x, y })
+    porthole.rig.input(mut r, .Down { x, y })
+    porthole.rig.input(mut r, .Up { x, y })
+    let _ = until(mut r, 0.25) { _ => false }
+}
+
+priv fn key(mut r: porthole.rig.Rig, k: ui.KeyIn) needs { porthole.rig.Deps } {
+    porthole.rig.input(mut r, .Key { key: k })
+    let _ = until(mut r, 0.25) { _ => false }
+}
+
+/// Uses the window the way a person does. Positions are for three cameras at 1280 by 800.
+priv fn hands(shots: str) -> u8 needs { Deps, std.sys.Env } {
+    let bad: u64 = 0
+    let r = porthole.rig.open(.Standard {}, std.sys.Env.var_non_empty("PORTHOLE_SERVER") ?? "http://localhost:5055")
+    // A run that was stopped halfway may have left cameras renamed or hidden.
+    porthole.media.Media.keep_view(std.bytes.of_str("").view_of())
+    let ready = until(mut r, 10.0) { a => a.cams.len() == 3 && a.cams[2].picture && a.items.len() > 50 && a.days.len() > 0 }
+    say(mut bad, ready is .Some(_), "ready")
+    r.app.shape = .Even
+    r.app.main = 0
+    let _ = until(mut r, 1.0) { _ => false }
+
+    for _ in 0..10u64 {
+        porthole.rig.input(mut r, .Move { x: 1150.0, y: 400.0 })
+        porthole.rig.input(mut r, .Wheel { x: 1150.0, y: 400.0, dy: 120.0, precise: true })
+        let _ = until(mut r, 0.05) { _ => false }
+    }
+    let _ = until(mut r, 1.5) { _ => false }
+    let row = (r.app.scroll / porthole.view.ROW).to_u64()
+    say(mut bad, r.app.scroll > 600.0, "the activity list scrolls (${r.app.scroll.to_i64()} points)")
+    let filled: u64 = 0
+    for k in row..row + 8 { if r.app.thumbs[k % porthole.view.THUMBS] == porthole.view.thumb_key(r.app.items[k]) { filled += 1 } }
+    say(mut bad, filled == 8, "and its pictures follow ($filled of 8)")
+    if shots != "" { let _ = porthole.rig.screenshot(r, "$shots/scrolled.png") }
+
+    press(mut r, 1180.0, 300.0)
+    say(mut bad, !r.app.live && r.app.playing, "clicking an item plays it")
+    key(mut r, .Space)
+    say(mut bad, !r.app.playing, "space pauses")
+    press(mut r, 1119.0, 108.0)
+    say(mut bad, r.app.filter == "dog" && porthole.app.listed(r.app).len() < r.app.items.len(), "a filter button filters")
+    press(mut r, 1015.0, 108.0)
+
+    press(mut r, 740.0, 200.0)
+    say(mut bad, r.app.focus == .Some(1), "clicking a camera enlarges it")
+    porthole.rig.input(mut r, .Wheel { x: 300.0, y: 300.0, dy: -80.0, precise: true })
+    let _ = until(mut r, 0.3) { _ => false }
+    say(mut bad, r.app.lens.by > 1.5, "scrolling on it magnifies")
+    let was = r.app.lens.x
+    porthole.rig.input(mut r, .Down { x: 300.0, y: 300.0 })
+    porthole.rig.input(mut r, .Move { x: 200.0, y: 300.0 })
+    porthole.rig.input(mut r, .Up { x: 200.0, y: 300.0 })
+    say(mut bad, r.app.lens.x > was && r.app.focus is .Some(_), "dragging looks around")
+    if shots != "" { let _ = until(mut r, 0.3) { _ => false }; let _ = porthole.rig.screenshot(r, "$shots/magnified.png") }
+    key(mut r, .Escape)
+    say(mut bad, r.app.lens.by == 1.0 && r.app.focus is .Some(_), "escape undoes the magnifying")
+    press(mut r, 300.0, 300.0)
+    say(mut bad, r.app.focus is .None, "a click goes back to all cameras")
+
+    press(mut r, 207.0, 26.0)
+    say(mut bad, r.app.pop == .Some(.Date), "the date opens the calendar")
+    press(mut r, 640.0, 500.0)
+    say(mut bad, r.app.pop is .None && r.app.focus is .None, "a click outside closes it and does nothing else")
+
+    press(mut r, 1081.0, 26.0)
+    press(mut r, 1000.0, 190.0)
+    key(mut r, .End)
+    porthole.rig.input(mut r, .Commit { text: " spare" })
+    let _ = until(mut r, 0.3) { _ => false }
+    say(mut bad, porthole.app.title(r.app.cams[0]) == "Front door spare", "typing renames a camera (${porthole.app.title(r.app.cams[0])})")
+    press(mut r, 834.0, 226.0)
+    say(mut bad, r.app.cams[1].hidden && porthole.app.lane_count(r.app) == 2, "the eye hides a camera")
+    if shots != "" { let _ = porthole.rig.screenshot(r, "$shots/hidden.png") }
+    press(mut r, 834.0, 226.0)
+    porthole.app.apply(mut r.app, .Rename(0, ""))
+    key(mut r, .Escape)
+    say(mut bad, r.app.pop is .None, "escape closes it")
+
+    porthole.rig.input(mut r, .Move { x: 600.0, y: 720.0 })
+    say(mut bad, r.app.hover is .Some(_), "the timeline shows the time under the pointer")
+    let aim = porthole.app.view_of(r.app).time_at(600.0 - porthole.app.GUTTER.to_f64())
+    press(mut r, 600.0, 720.0)
+    say(mut bad, std.f64.abs(r.app.t - aim) < 1.0, "and a click goes there")
+    porthole.app.apply(mut r.app, .Clip(30.0))
+    let saved = until(mut r, 15.0) { a => a.toast != "Saving clip" }
+    say(mut bad, saved is .Some(_) && r.app.saved, "a clip is saved to Downloads")
+    press(mut r, 1235.0, 630.0)
+    say(mut bad, r.app.live, "the live button goes live")
+    let _ = until(mut r, 0.3) { _ => false }
+    porthole.rig.close(mut r)
+    std.sys.Stdio.eprintln(if bad == 0 { "all good" } else { "$bad failed" })
+    if bad == 0 { 0 } else { 1 }
+}
+
+/// Pictures of every popover and layout at the window size given, to look at.
+priv fn gallery(shots: str, w: f32, h: f32) -> u8 needs { Deps, std.sys.Env } {
+    let r = porthole.rig.open_sized(.Standard {}, std.sys.Env.var_non_empty("PORTHOLE_SERVER") ?? "http://localhost:5055", w, h)
+    // A run that was stopped halfway may have left cameras renamed or hidden.
+    porthole.media.Media.keep_view(std.bytes.of_str("").view_of())
+    let _ = until(mut r, 10.0) { a => a.cams.len() > 0 && a.cams[0].picture && a.items.len() > 0 }
+    let _ = until(mut r, 2.5) { _ => false }
+    let steps: Vec<(str, porthole.app.Msg)> = [
+        ("live", .Close), ("date", .Open(.Date)), ("view", .Open(.View)), ("save", .Open(.Save)), ("help", .Open(.Help))
+        ("large", .Shape(.Large)), ("past", .Event(false)), ("focus", .Focus(0)), ("lens", .Magnify(0.3, 0.3, 3.0)), ("frame", .Frame)
+    ]
+    for s in steps {
+        r.app.pop = .None
+        porthole.app.apply(mut r.app, s.1.clone())
+        r.app.hover = .Some(300.0)
+        let _ = until(mut r, 0.7) { _ => false }
+        let _ = porthole.rig.screenshot(r, "$shots/${s.0}.png")
+    }
+    porthole.rig.close(mut r)
+    0
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost, ui.MacUnsafeHost, porthole.media.Media, std.sys.Host } {
+        let args = std.os.args()
+        // shortcut: `gallery WIDTH HEIGHT` is for looking at, not a check.
+        if args.len() == 4 && args[1] == "gallery" {
+            return gallery(args[0], (std.num.parse_i64(args[2]) catch { _ => 1280 }).to_f32(), (std.num.parse_i64(args[3]) catch { _ => 800 }).to_f32())
+        }
+        if args.len() > 0 && args[0] == "hands" { return hands(if args.len() > 1 { args[1].clone() } else { "" }) }
+        run(if args.len() > 0 { args[0].clone() } else { "" })
+    }
+}

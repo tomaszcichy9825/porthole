@@ -1,0 +1,680 @@
+/// One turn of the app: take in events and answers, decide what each camera should show, ask for
+/// what is missing, and draw. Everything runs on the main thread; slow work happens in the bridge.
+namespace porthole.rig
+
+pub bundle Deps = { ui.WindowHost, ui.MacUnsafeHost, porthole.media.Media }
+
+
+/// What a request was for. The answer comes back with the same number: kind, camera, block.
+priv fn ident(k: u64, cam: u64, block: u64) -> u64 { k << 56 | cam << 48 | block }
+
+const CONFIG: u64 = 1
+const RECORDINGS: u64 = 2
+const EVENTS: u64 = 3
+const PREVIEWS: u64 = 4
+const STILLS: u64 = 5
+const RECORDINGS_TAIL: u64 = 6
+const EVENTS_TAIL: u64 = 7
+const PREVIEWS_TAIL: u64 = 8
+const DAYS: u64 = 9
+const THUMB: u64 = 10
+/// Small pictures asked for at once.
+const THUMB_LOADS: u64 = 6
+
+/// Clips kept ready on each side of the playhead, per camera.
+const CLIPS_NEAR: u64 = 12
+const CLIP_LOADS: u64 = 4
+/// Seconds of recording opened at once.
+const WINDOW: f64 = 900.0
+const RETRY: f64 = 3.0
+/// What the decoder can take. Sound is not asked for.
+const CODECS: str = "avc1.640029,avc1.64002A,avc1.640033,hvc1.1.6.L153.B0"
+
+/// What the lanes were last painted from.
+@derive(Copy, Eq)
+priv struct LanesKey { px: i64, span: f64, w: f32, h: f32, rev: u64, live: bool }
+
+pub struct Rig {
+    pub app: porthole.app.App
+    sh: ui.Window
+    scene: ui.Scene<porthole.app.Msg>
+    ev: buf<ui.engine.HostEvent>
+    lanes: buf<u8>
+    scale: f64
+    last: f64 = 0.0
+    asked: Vec<u64> = []
+    failed: Vec<(u64, f64)> = []
+    next_clip: u64 = 1
+    tail_at: f64 = 0.0
+    stills_at: f64 = 0.0
+    plan_at: f64 = 0.0
+    lanes_key: LanesKey
+    second: i64 = 0
+    /// What the activity list was made from.
+    items_key: (u64, i64)
+    thumbs_loading: u64 = 0
+}
+
+pub fn open(mode: ui.SurfaceMode, server: str) -> Rig needs { Deps } { open_sized(mode, server, 1280.0, 800.0) }
+
+pub fn open_sized(mode: ui.SurfaceMode, server: str, w: f32, h: f32) -> Rig needs { Deps } {
+    let app = porthole.app.App { w, h }
+    let sh = ui.Window.open(app.w, app.h, "Porthole", ui.tokens.Theme.Dark, mode)
+    let _ = sh.set_traffic_light_inset(.Some(ui.TrafficLightInset { start: 18.0, top: 19.0 }))
+    let known = porthole.media.Media.start(sh.host_handle(), std.bytes.of_str(server).view_of()) == 1
+    app.now = porthole.media.Media.now()
+    app.t = app.now
+    let scene = ui.Scene.open<porthole.app.Msg>(256, app.w, app.h)
+    let r = Rig {
+        app, sh: move sh, scene: move scene
+        ev: std.buf.filled<ui.engine.HostEvent>(32, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
+        lanes: std.buf.new<u8>()
+        scale: 2.0
+        lanes_key: LanesKey { px: 0, span: 0.0, w: 0.0, h: 0.0, rev: 0, live: false }
+        items_key: (0, 0)
+    }
+    if known { connect(mut r) } else {
+        r.app.phase = .Login
+        r.app.wants.push(.Login)
+    }
+    r
+}
+
+pub fn close(mut r: Rig) needs { Deps } {
+    porthole.media.Media.stop()
+    r.sh.close()
+}
+
+pub fn screenshot(r: Rig, path: str) -> bool needs { Deps } { r.sh.screenshot(path) }
+
+priv fn get(id: u64, path: str) needs { porthole.media.Media } { porthole.media.Media.get(id, std.bytes.of_str(path).view_of()) }
+
+priv fn connect(mut r: Rig) needs { porthole.media.Media } {
+    r.app.phase = .Connecting
+    r.app.note = "Connecting"
+    get(ident(CONFIG, 0, 0), "/api/config")
+}
+
+/// Runs one turn. Returns false when the window closes. `wait_ms` bounds how long it may sleep.
+pub fn turn(mut r: Rig, wait_ms: u64) -> bool needs { Deps } {
+    let busy = porthole.app.moving(r.app) || r.app.playing || (r.app.phase is .Ready && waiting_for_picture(r.app))
+    let wait: u64 = if busy { 2 } else { wait_ms }
+    let was_playing = r.app.playing
+    {
+        let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut r.ev, 0u64, 32u64)
+        if !r.sh.poll_inputs_with(wait, mut into, mut r.scene, mut r.app, ui.OutlineText {}, porthole.view.draw, porthole.app.on) { return false }
+    }
+    let now = porthole.media.Media.now()
+    // macOS draws a covered window only about twice a second, so turns can be long while playing.
+    // Before playing starts the last turn may be long ago, and that time must not count.
+    let dt = if was_playing { std.f64.clamp(now - r.last, 0.0, 2.0) } else { 0.0 }
+    r.last = now
+    r.app.now = now
+    r.app.utc_offset = porthole.media.Media.utc_offset(r.app.t)
+    let size = r.scene.vp()
+    if size.w != r.app.w || size.h != r.app.h {
+        r.app.w = size.w
+        r.app.h = size.h
+        r.scene.invalidate()
+    }
+    answers(mut r)
+    wants(mut r)
+    if r.app.toast != "" && now > r.app.toast_until { r.app.toast = ""; r.scene.invalidate() }
+    if r.app.phase is .Ready {
+        advance(mut r.app, dt)
+        if now > r.plan_at {
+            r.plan_at = now + 0.1
+            plan(mut r)
+        }
+        for i in 0..r.app.cams.len() { steer(mut r, i) }
+        paint_lanes(mut r)
+        activity(mut r)
+    }
+    let second = std.f64.floor(r.app.t).to_i64()
+    if second != r.second {
+        r.second = second
+        r.scene.invalidate()
+    }
+    let kind = r.scene.step_host_with(r.app, mut r.sh, porthole.view.draw)
+    if !(kind is ui.engine.FrameKind.Idle) { let _ = r.sh.present(mut r.scene, kind, r.scene.wants_frame()) }
+    true
+}
+
+/// One mouse or keyboard input, as if it came from the window. For checks.
+pub fn input(mut r: Rig, ev: ui.Input) { r.scene.input_with(mut r.app, ev, porthole.view.draw, porthole.app.on) }
+
+/// Paused, but the recording's own frame is not on screen yet.
+priv fn waiting_for_picture(a: porthole.app.App) -> bool {
+    if a.live { return false }
+    for i in 0..a.cams.len() {
+        if porthole.app.visible(a, i) && !a.cams[i].sharp && a.cams[i].play is .Some(_) { return true }
+    }
+    false
+}
+
+/// Carries out what the last messages asked for outside the window.
+priv fn wants(mut r: Rig) needs { Deps } {
+    let all = r.app.wants.clone()
+    r.app.wants = []
+    for w in all {
+        match w {
+            .Login => porthole.media.Media.login_panel()
+            .Reveal => porthole.media.Media.reveal()
+            .Keep => porthole.media.Media.keep_view(std.bytes.of_str(porthole.app.keep(r.app)).view_of())
+            .Frame(i) => porthole.media.Media.save_frame(i, std.bytes.of_str("${file_name(r.app, i, r.app.t)}.jpg").view_of())
+            .Clip { cam, from, to } => {
+                let path = "/api/${r.app.cams[cam].info.name}/start/${std.text.fmt_f64_fixed(from, 2)}/end/${std.text.fmt_f64_fixed(to, 2)}/clip.mp4"
+                porthole.media.Media.save_clip(std.bytes.of_str(path).view_of(), std.bytes.of_str("${file_name(r.app, cam, from)}.mp4").view_of())
+            }
+        }
+    }
+}
+
+/// `Front door 2027-01-31 14.05.09`.
+priv fn file_name(a: porthole.app.App, i: u64, t: f64) -> str {
+    let d = porthole.timeline.date_of(porthole.timeline.day_number(t, a.utc_offset))
+    "${porthole.app.title(a.cams[i])} ${d.year}-${two(d.month)}-${two(d.day)} ${porthole.timeline.clock(t, a.utc_offset, true).replace(":", ".")}"
+}
+
+priv fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+priv fn text(what: u32) -> str needs { porthole.media.Media } {
+    let out = std.buf.filled<u8>(16384, 0)
+    let n: u64 = 0
+    {
+        let into = std.buf.slice_u8_mut(mut out, 0, 16384)
+        n = porthole.media.Media.text(what, mut into)
+    }
+    let all = std.buf.view_of(out)
+    std.text.from_utf8_lossy(all[0..n])
+}
+
+// ---- activity --------------------------------------------------------------------------------
+
+/// Rebuilds the list when its day or the data behind it changed, and fills in the pictures of the
+/// rows in view. Left alone during a drag, which needs the time for the cameras.
+priv fn activity(mut r: Rig) needs { Deps } {
+    let y = r.scene.scroll_of(porthole.view.list_id())
+    if y != r.app.scroll { r.app.scroll = y; r.scene.invalidate() }
+    if porthole.app.moving(r.app) { return }
+    let key = (r.app.rev, porthole.timeline.day_number(r.app.t, r.app.utc_offset))
+    if key != r.items_key {
+        r.items_key = key
+        r.app.items = porthole.app.activity(r.app)
+        if r.app.filter != "" && !porthole.app.labels(r.app).contains(r.app.filter) { r.app.filter = "" }
+        r.scene.invalidate()
+    }
+    if !porthole.app.panel_open(r.app) { return }
+    while r.app.thumbs.len() < porthole.view.THUMBS { r.app.thumbs.push(0) }
+    let found = porthole.app.listed(r.app)
+    let (from, to) = porthole.view.rows(r.app, found.len(), porthole.app.stage(r.app).1)
+    for k in from..to {
+        let e = r.app.items[found[k]]
+        let key = porthole.view.thumb_key(e)
+        let slot = k % porthole.view.THUMBS
+        if r.app.thumbs[slot] == key { continue }
+        let id = THUMB << 56 | key
+        let pb = porthole.media.Media.thumb(id)
+        if pb != 0 {
+            if r.sh.bind_external(ui.ExternalSlot { raw: (porthole.view.THUMB_SLOT + slot).to_u32() }, ui.ExternalSource.PixelBuffer, pb, true) {
+                r.app.thumbs[slot] = key
+                r.scene.invalidate()
+            }
+            continue
+        }
+        if r.thumbs_loading >= THUMB_LOADS || r.asked.contains(id) || (r.failed.any { f => f.0 == id && r.app.now < f.1 }) { continue }
+        let .Some(src) = thumb_source(r.app.cams[e.cam], e.peak) else { continue }
+        r.asked.push(id)
+        r.thumbs_loading += 1
+        porthole.media.Media.thumb_load(id, std.bytes.of_str(src.0).view_of(), src.1)
+    }
+}
+
+/// The preview clip that covers `t` and the time within it, or a still of the current hour.
+priv fn thumb_source(c: porthole.app.Cam, t: f64) -> Option<(str, f64)> {
+    for k in c.clips { if t >= k.start && t < k.end { return .Some((k.src.clone(), t - k.start)) } }
+    let .Some(s) = still_at(c, t) else { return .None }
+    .Some((still_path(s.file), -1.0))
+}
+
+// ---- time ------------------------------------------------------------------------------------
+
+/// Moves the clock. While playing it waits until at least one camera has its recording open, and
+/// it steps over stretches that no visible camera recorded.
+pub fn advance(mut a: porthole.app.App, dt: f64) needs { porthole.media.Media } {
+    if a.live { a.t = a.now; return }
+    if !a.playing || a.grab is .Some(_) { return }
+    let recorded = false
+    let ready = porthole.app.fast(a)
+    let next: Option<f64> = .None
+    for i in 0..a.cams.len() {
+        if !porthole.app.visible(a, i) { continue }
+        if porthole.timeline.recorded_at(a.cams[i].segs, a.t) {
+            recorded = true
+            if a.cams[i].sharp { ready = true }
+        } else if porthole.timeline.next_recorded(a.cams[i].segs, a.t) is .Some(n) {
+            if n < (next ?? std.f64.INFINITY) { next = .Some(n) }
+        }
+    }
+    if recorded {
+        if ready { a.t += dt * a.speed }
+    } else if next is .Some(n) {
+        a.t = n
+    } else if a.now - a.t < 60.0 {
+        a.t = a.now
+    }
+    if a.t >= a.now - 1.0 { a.live = true; a.playing = false; a.t = a.now }
+}
+
+// ---- pictures --------------------------------------------------------------------------------
+
+priv fn steer(mut r: Rig, i: u64) needs { Deps } {
+    let a_live = r.app.live
+    let seen = porthole.app.visible(r.app, i)
+    let now = r.app.now
+    if !seen || !a_live {
+        // Live stays open while dragging, so that a short look back does not reconnect.
+        if r.app.cams[i].live_open && (!seen || !porthole.app.moving(r.app)) {
+            porthole.media.Media.live_close(i)
+            r.app.cams[i].live_open = false
+        }
+    }
+    if !seen { close_play(mut r.app.cams[i], i); return }
+    if a_live {
+        close_play(mut r.app.cams[i], i)
+        if !r.app.cams[i].live_open && now >= r.app.cams[i].live_retry {
+            let path = "/live/mse/api/ws?src=${r.app.cams[i].info.stream}"
+            let hello = "{\"type\":\"mse\",\"value\":\"$CODECS\"}"
+            porthole.media.Media.live_open(i, std.bytes.of_str(path).view_of(), std.bytes.of_str(hello).view_of())
+            r.app.cams[i].live_open = true
+            r.app.cams[i].live_track = 0
+        }
+        let _ = show(mut r, i, .Live, .None)
+        return
+    }
+    let t = r.app.t
+    let whole = !porthole.app.moving(r.app) && !porthole.app.fast(r.app)
+    let rate: f32 = if r.app.playing { r.app.speed.to_f32() } else { 0.0 }
+    if whole && porthole.timeline.recorded_at(r.app.cams[i].segs, t) {
+        let want = steer_play(mut r.app.cams[i], i, t, rate, now)
+        if want is .Some(w) {
+            if show(mut r, i, .Play, .Some(w)) { r.app.cams[i].sharp = true }
+        }
+        porthole.media.Media.play_sound(i, if r.app.sound && i == (r.app.focus ?? r.app.main) { 1 } else { 0 })
+        if r.app.cams[i].sharp { return }
+    } else {
+        if r.app.cams[i].play is .Some(p) && p.rate != 0.0 {
+            porthole.media.Media.play_rate(i, 0.0)
+            r.app.cams[i].play = .Some(porthole.app.Play { rate: 0.0, ..p })
+        }
+        if r.app.cams[i].sharp {
+            r.app.cams[i].sharp = false
+            porthole.media.Media.reshow(i)
+        }
+    }
+    seek_preview(r.app.cams[i], i, t)
+    let _ = show(mut r, i, .Preview, .None)
+}
+
+priv fn close_play(mut c: porthole.app.Cam, i: u64) needs { porthole.media.Media } {
+    if c.play is .Some(_) { porthole.media.Media.play_close(i) }
+    c.play = .None
+    c.sharp = false
+}
+
+/// Keeps the player at `t`. Returns the player time that should be on screen once it is there.
+priv fn steer_play(mut c: porthole.app.Cam, i: u64, t: f64, rate: f32, now: f64) -> Option<f64> needs { porthole.media.Media } {
+    let inside = match c.play { .Some(p) => t >= p.from && t <= p.to, .None => false }
+    if !inside {
+        if now < c.play_retry { return .None }
+        let k = porthole.timeline.seg_before(c.segs, t) ?? return .None
+        // A little earlier, so that stepping back a few seconds stays in the same file.
+        let back = porthole.timeline.seg_before(c.segs, t - 20.0) ?? k
+        let from = c.segs[back].start
+        let last = c.segs[c.segs.len() - 1].end
+        let to = std.f64.min(from + WINDOW, last)
+        let at = porthole.timeline.to_play(c.segs, from, t)
+        // Just after the piece begins: the piece before ends at the same instant, and asking for
+        // that exact time would pull in its last frames too.
+        let path = "/vod/${c.info.name}/start/${std.text.fmt_f64_fixed(from + 0.0004, 4)}/end/${std.text.fmt_f64_fixed(to, 3)}/master.m3u8"
+        porthole.media.Media.play_open(i, std.bytes.of_str(path).view_of(), at, rate)
+        c.play = .Some(porthole.app.Play { from, to, sought: at, sought_at: now, rate })
+        return .None
+    }
+    let p = c.play ?? return .None
+    let want = porthole.timeline.to_play(c.segs, p.from, t)
+    let at: f64 = 0.0
+    let state = porthole.media.Media.play_state(i, mut at)
+    if state == 0 || state == 3 {
+        close_play(mut c, i)
+        c.play_retry = now + RETRY
+        return .None
+    }
+    if p.rate != rate {
+        porthole.media.Media.play_rate(i, rate)
+        p.rate = rate
+    }
+    let off = if rate == 0.0 { std.f64.abs(want - p.sought) > 0.03 && std.f64.abs(want - at) > 0.03 }
+        else { std.f64.abs(want - at) > 0.7 && now - p.sought_at > 1.5 }
+    if off && state != 1 || off && rate == 0.0 {
+        porthole.media.Media.play_seek(i, want)
+        p.sought = want
+        p.sought_at = now
+    }
+    c.play = .Some(p)
+    .Some(want)
+}
+
+priv fn seek_preview(c: porthole.app.Cam, i: u64, t: f64) needs { porthole.media.Media } {
+    for k in c.clips {
+        if t >= k.start && t < k.end {
+            if k.state is .Ready { porthole.media.Media.clip_seek(i, k.id, t - k.start) }
+            return
+        }
+    }
+    let .Some(s) = still_at(c, t) else { return }
+    porthole.media.Media.still_seek(i, s.at, std.bytes.of_str(still_path(s.file)).view_of())
+}
+
+priv fn still_at(c: porthole.app.Cam, t: f64) -> Option<porthole.api.Still> {
+    if c.stills.len() == 0 { return .None }
+    let lo: u64 = 0
+    let hi = c.stills.len()
+    let want = (t * 10.0).to_u64()
+    while hi - lo > 1 {
+        let m = (lo + hi) / 2
+        if c.stills[m].at <= want { lo = m } else { hi = m }
+    }
+    if c.stills[lo].at > want + 100 { .None } else { .Some(c.stills[lo].clone()) }
+}
+
+priv fn still_path(file: str) -> str { "/api/preview/$file/thumbnail.webp" }
+
+/// Puts the newest frame of `src` on screen. With `near`, only a frame close to that player time
+/// counts, because frames from before a seek can still arrive after it.
+priv fn show(mut r: Rig, i: u64, src: porthole.media.Source, near: Option<f64>) -> bool needs { Deps } {
+    let pts: f64 = 0.0
+    let w: u32 = 0
+    let h: u32 = 0
+    let from: u64 = match src { .Preview => 0, .Play => 1, .Live => 2 }
+    let pb = porthole.media.Media.frame(i, from, mut pts, mut w, mut h)
+    if pb == 0 { return false }
+    if near is .Some(t) && std.f64.abs(pts - t) > 1.2 { return false }
+    let slot = ui.ExternalSlot { raw: (i + 1).to_u32() }
+    if !r.sh.bind_external(slot, ui.ExternalSource.PixelBuffer, pb, true) { return false }
+    r.app.cams[i].picture = true
+    r.scene.invalidate()
+    true
+}
+
+priv fn paint_lanes(mut r: Rig) needs { Deps } {
+    let a = r.app
+    let wide = porthole.app.strip_w(a)
+    let tall = porthole.app.lane_h(a)
+    let px = a.span / (wide.to_f64() * r.scale)
+    let key = LanesKey { px: std.f64.floor(a.t / px).to_i64(), span: a.span, w: wide, h: tall, rev: a.rev, live: a.live }
+    if key == r.lanes_key { return }
+    r.lanes_key = key
+    let w = (wide.to_f64() * r.scale).to_u64()
+    let lane = (tall.to_f64() * r.scale).to_u64()
+    porthole.lanes.paint(mut r.lanes, r.app, w, lane)
+    let _ = r.sh.upload_external(ui.ExternalSlot { raw: porthole.view.LANES_SLOT }, std.buf.view_of(r.lanes), w, lane * porthole.app.lane_count(r.app), ui.PixelOrder.Bgra8)
+    r.scene.invalidate()
+}
+
+// ---- requests --------------------------------------------------------------------------------
+
+priv fn ask(mut r: Rig, id: u64, path: str) needs { porthole.media.Media } {
+    if r.asked.contains(id) { return }
+    for f in r.failed { if f.0 == id && r.app.now < f.1 { return } }
+    r.failed.retain { f => f.0 != id }
+    r.asked.push(id)
+    get(id, path)
+}
+
+/// Asks for whatever the timeline shows and is not here yet, nearest first.
+priv fn plan(mut r: Rig) needs { porthole.media.Media } {
+    let a = r.app
+    let now = a.now
+    let first = std.f64.floor((a.t - a.span) / porthole.app.BLOCK).to_i64()
+    let last = std.f64.floor(std.f64.min(a.t + a.span, now) / porthole.app.BLOCK).to_i64()
+    let blocks: Vec<i64> = []
+    for b in first..last + 1 { blocks.push(b) }
+    if !porthole.app.moving(a) {
+        // The whole day, for the activity list.
+        let day = (porthole.timeline.day_number(a.t, a.utc_offset) * 86400 - a.utc_offset).to_f64()
+        for b in std.f64.floor(day / porthole.app.BLOCK).to_i64()..std.f64.floor(std.f64.min(day + 86399.0, now) / porthole.app.BLOCK).to_i64() + 1 {
+            if !blocks.contains(b) { blocks.push(b) }
+        }
+    }
+    for b in blocks {
+        let from = b.to_f64() * porthole.app.BLOCK
+        let to = from + porthole.app.BLOCK
+        let n = b.to_u64()
+        for i in 0..r.app.cams.len() {
+            ask(mut r, ident(RECORDINGS, i, n), "/api/${r.app.cams[i].info.name}/recordings?after=${from.to_i64()}&before=${to.to_i64()}")
+        }
+        ask(mut r, ident(PREVIEWS, 0, n), "/api/preview/all/start/${from.to_i64()}/end/${to.to_i64()}")
+        ask(mut r, ident(EVENTS, 0, n), "/api/events?after=${from.to_i64()}&before=${to.to_i64()}&limit=2000&include_thumbnails=0")
+    }
+    let hour_now = (now / 3600.0).to_u64()
+    for i in 0..r.app.cams.len() {
+        let id = ident(DAYS, i, hour_now)
+        if !r.asked.contains(id) { ask(mut r, id, "/api/${r.app.cams[i].info.name}/recordings/summary?timezone=${text(1).replace("/", "%2F")}") }
+    }
+    if now > r.tail_at {
+        r.tail_at = now + 10.0
+        let hour = (now - 3600.0).to_i64()
+        for i in 0..r.app.cams.len() {
+            let segs = r.app.cams[i].segs
+            let since = if segs.len() > 0 && segs[segs.len() - 1].end > now - 3600.0 { (segs[segs.len() - 1].start - 30.0).to_i64() } else { hour }
+            get(ident(RECORDINGS_TAIL, i, since.to_u64()), "/api/${r.app.cams[i].info.name}/recordings?after=$since&before=${now.to_i64() + 60}")
+        }
+        get(ident(EVENTS_TAIL, 0, hour.to_u64()), "/api/events?after=$hour&before=${now.to_i64() + 60}&limit=2000&include_thumbnails=0")
+    }
+    if now > r.stills_at {
+        r.stills_at = now + 30.0
+        get(ident(PREVIEWS_TAIL, 0, 0), "/api/preview/all/start/${(now - 7200.0).to_i64()}/end/${now.to_i64()}")
+        for i in 0..r.app.cams.len() {
+            get(ident(STILLS, i, 0), "/api/preview/${r.app.cams[i].info.name}/start/${(now - 3700.0).to_i64()}/end/${now.to_i64()}/frames")
+        }
+    }
+    load_clips(mut r)
+}
+
+priv fn load_clips(mut r: Rig) needs { porthole.media.Media } {
+    let loading: u64 = 0
+    for i in 0..r.app.cams.len() { for k in r.app.cams[i].clips { if k.state is .Loading { loading += 1 } } }
+    while loading < CLIP_LOADS {
+        let best: Option<(u64, u64)> = .None
+        let best_away = std.f64.INFINITY
+        for i in 0..r.app.cams.len() {
+            if !porthole.app.visible(r.app, i) { continue }
+            let clips = r.app.cams[i].clips
+            for k in 0..clips.len() {
+                if !(clips[k].state is .Absent) { continue }
+                let away = std.f64.abs((clips[k].start + clips[k].end) / 2.0 - r.app.t)
+                if away < best_away && away < CLIPS_NEAR.to_f64() / 2.0 * 3600.0 { best_away = away; best = .Some((i, k)) }
+            }
+        }
+        let .Some(b) = best else { return }
+        let c = r.app.cams[b.0].clips[b.1]
+        porthole.media.Media.clip_load(b.0, c.id, std.bytes.of_str(c.src).view_of(), if best_away < 3600.0 { 1.0 } else { 0.3 })
+        r.app.cams[b.0].clips[b.1].state = .Loading
+        loading += 1
+    }
+}
+
+// ---- answers ---------------------------------------------------------------------------------
+
+priv fn answers(mut r: Rig) needs { Deps } {
+    while true {
+        let id: u64 = 0
+        let status: i64 = 0
+        let len: u64 = 0
+        let kind = porthole.media.Media.next(mut id, mut status, mut len)
+        if kind == 0 { return }
+        let body = std.buf.filled<u8>(len, 0)
+        if len > 0 {
+            let into = std.buf.slice_u8_mut(mut body, 0, len)
+            let _ = porthole.media.Media.take(mut into)
+        }
+        let bytes = std.buf.view_of(body)
+        if kind == porthole.media.EV_HTTP { http(mut r, id, status, bytes) }
+        else if kind == porthole.media.EV_LIVE_DATA { live_data(mut r.app.cams[id], id, bytes) }
+        else if kind == porthole.media.EV_LIVE_CLOSED {
+            r.app.cams[id].live_open = false
+            r.app.cams[id].live_retry = r.app.now + RETRY
+        } else if kind == porthole.media.EV_PINCH {
+            porthole.app.apply(mut r.app, .Zoom(std.f64.exp(-(status.to_f64()) / 1.0e6)))
+            r.scene.invalidate()
+        } else if kind == porthole.media.EV_CLIP { clip_state(mut r.app, id, status) }
+        else if kind == porthole.media.EV_THUMB {
+            if r.thumbs_loading > 0 { r.thumbs_loading -= 1 }
+            // Asked for again once it has left memory, or after a while if it failed.
+            r.asked.retain { a => a != id }
+            if status != 1 { r.failed.push((id, r.app.now + 60.0)) }
+        } else if kind == porthole.media.EV_SAVED {
+            porthole.app.say(mut r.app, if status == 1 { "Saved to Downloads" } else { "Could not save it" })
+            r.app.saved = status == 1
+            r.scene.invalidate()
+        }
+        else if kind == porthole.media.EV_LOGIN {
+            if status == 200 { forget(mut r); connect(mut r) }
+            else if status >= 0 { r.app.note = if status == 401 || status == 400 { "Wrong user or password" } else { "Could not reach the server" } }
+            r.scene.invalidate()
+        }
+    }
+}
+
+priv fn forget(mut r: Rig) needs { porthole.media.Media } {
+    for i in 0..r.app.cams.len() {
+        porthole.media.Media.live_close(i)
+        porthole.media.Media.play_close(i)
+    }
+    r.app.cams = []
+    r.app.known = []
+    r.app.items = []
+    r.app.thumbs = []
+    r.app.days = []
+    r.app.main = 0
+    r.app.save_cam = 0
+    r.app.focus = .None
+    r.asked = []
+    r.failed = []
+    r.tail_at = 0.0
+    r.stills_at = 0.0
+}
+
+priv fn clip_state(mut a: porthole.app.App, id: u64, status: i64) {
+    for i in 0..a.cams.len() {
+        for k in 0..a.cams[i].clips.len() {
+            if a.cams[i].clips[k].id == id {
+                a.cams[i].clips[k].state = if status == 1 { .Ready } else if status < 0 { .Absent } else { .Bad }
+                return
+            }
+        }
+    }
+}
+
+priv fn live_data(mut c: porthole.app.Cam, i: u64, bytes: [u8]) needs { porthole.media.Media } {
+    if porthole.fmp4.track(bytes) is .Some(t) {
+        c.live_track = t.id
+        porthole.media.Media.live_config(i, if t.codec is .H265 { 2 } else { 1 }, t.width, t.height, t.config.view_of())
+    }
+    if c.live_track == 0 { return }
+    for s in porthole.fmp4.samples(bytes, c.live_track) {
+        porthole.media.Media.live_sample(i, bytes[s.at..s.at + s.len], if s.key { 1 } else { 0 })
+    }
+}
+
+priv fn http(mut r: Rig, id: u64, status: i64, body: [u8]) needs { porthole.media.Media } {
+    let kind = id >> 56
+    let cam = id >> 48 & 255
+    let block = id & 0xFFFFFFFFFFFF
+    if kind == CONFIG {
+        r.scene.invalidate()
+        if status == 401 {
+            r.app.phase = .Login
+            r.app.note = "Sign in to Frigate"
+            r.app.wants.push(.Login)
+            return
+        }
+        let none: Vec<porthole.api.CameraInfo> = []
+        let found = if status == 200 { porthole.api.cameras(body) catch { _ => none } } else { none }
+        if found.len() == 0 {
+            r.app.phase = .Login
+            r.app.note = if status == 200 { "This server has no cameras to show" } else { "Could not reach the server" }
+            return
+        }
+        // shortcut: sixteen cameras, raise MAX_CAMS in media.m and the lane slot for more.
+        r.app.cams = []
+        for c in found { if r.app.cams.len() < 16 { r.app.cams.push(porthole.app.Cam { info: c.clone() }) } }
+        r.app.server = text(0)
+        porthole.app.recall(mut r.app, text(2))
+        r.app.phase = .Ready
+        r.app.note = ""
+        return
+    }
+    if cam >= r.app.cams.len() { return }
+    // Frigate answers 404 when a stretch has no previews, which is an answer, not a failure.
+    let empty = status == 404 && (kind == PREVIEWS || kind == PREVIEWS_TAIL)
+    if status != 200 && !empty {
+        r.asked.retain { a => a != id }
+        r.failed.push((id, r.app.now + RETRY))
+        r.app.note = if status == 401 { "Signed out" } else { "Server not answering" }
+        r.scene.invalidate()
+        return
+    }
+    if r.app.note != "" { r.app.note = ""; r.scene.invalidate() }
+    if empty { return }
+    take(mut r, kind, cam, block, body) catch { _ => {
+        r.app.note = "Unexpected answer from the server"
+        r.scene.invalidate()
+    } }
+    r.app.rev += 1
+}
+
+priv fn take(mut r: Rig, kind: u64, cam: u64, block: u64, body: [u8]) needs { porthole.media.Media } fails { std.json.Bad } {
+    let from = block.to_f64() * porthole.app.BLOCK
+    if kind == RECORDINGS || kind == RECORDINGS_TAIL {
+        let got = porthole.api.recordings(body)?
+        for s in got { if s.motion > r.app.cams[cam].motion_top { r.app.cams[cam].motion_top = s.motion } }
+        if kind == RECORDINGS {
+            porthole.timeline.merge(mut r.app.cams[cam].segs, got, from, from + porthole.app.BLOCK)
+            r.app.known.push(block.to_i64())
+        } else { porthole.timeline.merge(mut r.app.cams[cam].segs, got, block.to_f64(), std.f64.INFINITY) }
+    } else if kind == EVENTS || kind == EVENTS_TAIL {
+        let got = porthole.api.events(body)?
+        let lo = if kind == EVENTS { from } else { block.to_f64() }
+        let hi = if kind == EVENTS { from + porthole.app.BLOCK } else { std.f64.INFINITY }
+        for i in 0..r.app.cams.len() {
+            r.app.cams[i].events.retain { e => e.start < lo || e.start >= hi }
+            for e in got { if e.camera == r.app.cams[i].info.name && e.start >= lo && e.start < hi { r.app.cams[i].events.push(e.clone()) } }
+        }
+    } else if kind == PREVIEWS || kind == PREVIEWS_TAIL {
+        for p in porthole.api.previews(body)? {
+            for i in 0..r.app.cams.len() {
+                if r.app.cams[i].info.name != p.camera { continue }
+                if (r.app.cams[i].clips.any { k => k.start == p.start }) { continue }
+                r.app.cams[i].clips.push(porthole.app.Clip { id: r.next_clip, src: p.src.clone(), start: p.start, end: p.end })
+                r.next_clip += 1
+            }
+        }
+    } else if kind == DAYS {
+        for n in porthole.api.days(body)? { if !r.app.days.contains(n) { r.app.days.push(n) } }
+        r.scene.invalidate()
+    } else if kind == STILLS {
+        let got = porthole.api.stills(body, r.app.cams[cam].info.name)?
+        // One in twenty seconds is fetched ahead; dragging fills in the rest around the playhead.
+        let last: u64 = 0
+        for s in got {
+            if s.at >= last + 200 {
+                last = s.at
+                porthole.media.Media.still_load(cam, s.at, std.bytes.of_str(still_path(s.file)).view_of())
+            }
+        }
+        if got.len() > 0 { porthole.media.Media.still_trim(cam, got[0].at) }
+        r.app.cams[cam].stills = got
+    }
+}

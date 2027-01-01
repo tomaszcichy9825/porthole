@@ -1,0 +1,100 @@
+/// Paints the timeline lanes into pixels: a dark strip where something was recorded, movement on it
+/// as a row of bars, in colour where something was detected, and the playhead. One texture is far cheaper than thousands of shapes, and it is redrawn on every drag.
+namespace porthole.lanes
+
+const EMPTY: u32 = 0xFF0E0E0E
+const RECORDED: u32 = 0xFF1F1F1F
+const QUIET: u32 = 0xFF4A4A4A
+const MOVING: u32 = 0xFFB4B4B4
+/// Width of a bar and the distance to the next, in pixels.
+const BAR: u64 = 4
+const PITCH: u64 = 7
+
+priv fn solid(rgb: u32) -> u32 { 0xFF000000 | rgb }
+
+priv fn col(x: f64, w: u64) -> u64 { if x <= 0.0 { 0 } else if x >= w.to_f64() { w } else { x.to_u64() } }
+
+/// Fills `px` with `w` by `lanes * lane_h` BGRA pixels.
+pub fn paint(mut px: buf<u8>, a: porthole.app.App, w: u64, lane_h: u64) {
+    let lanes = porthole.app.lane_count(a)
+    let need = w * lane_h * lanes * 4
+    if std.buf.len(px) != need { px = std.buf.filled<u8>(need, 0) }
+    let v = porthole.timeline.View { t: a.t, span: a.span, width: w.to_f64() }
+    let left = v.left()
+    let right = left + a.span
+    let bar_max = lane_h * 7 / 10
+    let mast = std.num.max((w.to_f64() * v.at).to_u64(), 2)
+    let head = solid(porthole.look.ACCENT)
+    // Bars stand at fixed times, so that they travel with the footage instead of shimmering.
+    let each = a.span * PITCH.to_f64() / w.to_f64()
+    let first = std.f64.floor(left / each)
+    let at_row: u64 = 0
+    for i in 0..a.cams.len() {
+        if !porthole.app.visible(a, i) { continue }
+        let base: Vec<u32> = std.Vec.filled(w, EMPTY)
+        let bars: Vec<u64> = std.Vec.filled(w, 0)
+        let marks: Vec<u32> = std.Vec.filled(w, 0)
+        let k: u64 = match porthole.timeline.seg_before(a.cams[i].segs, left) { .Some(s) => s, .None => 0 }
+        let top = std.f32.max(a.cams[i].motion_top, 1.0)
+        while k < a.cams[i].segs.len() {
+            let s = a.cams[i].segs[k]
+            k += 1
+            if s.start > right { break }
+            let x0 = col(v.x_of(s.start), w)
+            let x1 = col(v.x_of(s.end + 0.5) + 1.0, w)
+            // The square root keeps small movements visible next to large ones.
+            let bar = (std.f32.sqrt(std.f32.min(s.motion / top, 1.0)) * bar_max.to_f32()).to_u64()
+            for x in x0..x1 {
+                base[x] = RECORDED
+                if bar > bars[x] { bars[x] = bar }
+            }
+        }
+        for e in a.cams[i].events {
+            if e.start > right { continue }
+            let end = e.end ?? a.now
+            if end < left { continue }
+            let c = solid(porthole.look.kind(e.label))
+            let x0 = col(v.x_of(e.start), w)
+            for x in x0..std.num.min(std.num.max(col(v.x_of(end), w), x0 + 4), w) { marks[x] = c }
+        }
+        let now_x = col(v.x_of(a.now), w)
+        for x in now_x..w { base[x] = EMPTY; marks[x] = 0 }
+        // Half the height and the colour of the bar that covers each column.
+        let half: Vec<u64> = std.Vec.filled(w, 0)
+        let ink: Vec<u32> = std.Vec.filled(w, 0)
+        for b in 0..w / PITCH + 2 {
+            let at = v.x_of((first + b.to_f64()) * each)
+            let x0 = col(at, w)
+            let x1 = col(at + BAR.to_f64(), w)
+            let most: u64 = 0
+            let mark: u32 = 0
+            let any = false
+            for x in x0..col(at + PITCH.to_f64(), w) {
+                if base[x] == RECORDED { any = true }
+                if bars[x] > most { most = bars[x] }
+                if marks[x] != 0 { mark = marks[x] }
+            }
+            if !any { continue }
+            // Something detected is always tall enough to notice.
+            let tall = std.num.max(most, if mark != 0 { bar_max / 2 } else { BAR })
+            let c = if mark != 0 { mark } else if most > BAR { MOVING } else { QUIET }
+            for x in x0..x1 { if base[x] == RECORDED { half[x] = tall / 2; ink[x] = c } }
+        }
+        let middle = (lane_h - 2) / 2
+        for y in 0..lane_h {
+            let o = (at_row + y) * w * 4
+            // The lower half mirrors the upper one, and copying a row is far cheaper than painting it.
+            if y > middle && y + 3 < lane_h {
+                std.buf.copy_within(mut px, o, (at_row + middle * 2 - y) * w * 4, w * 4)
+                continue
+            }
+            let off = middle - std.num.min(y, middle)
+            for x in 0..w {
+                let c = if y + 3 >= lane_h { EMPTY } else if off < half[x] { ink[x] } else { base[x] }
+                std.bytes.store_u32_le(mut px, o + x * 4, c)
+            }
+            for x in mast - 2..mast + 2 { std.bytes.store_u32_le(mut px, o + x * 4, head) }
+        }
+        at_row += lane_h
+    }
+}

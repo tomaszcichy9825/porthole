@@ -1,0 +1,170 @@
+/// Time arithmetic for the timeline: zoom, positions, labels, and mapping between clock time and
+/// the time of a joined-up recording. Pure, so every rule here has a test.
+namespace porthole.timeline
+
+/// One stored piece of recording, about ten seconds long.
+@derive(Copy, Eq, Show)
+pub struct Seg {
+    pub start: f64
+    pub end: f64
+    pub motion: f32 = 0.0
+}
+
+/// Seconds visible across the whole timeline.
+pub const MIN_SPAN: f64 = 60.0
+pub const MAX_SPAN: f64 = 604800.0
+
+/// Where the playhead stands across the timeline: near the right, since only the past has footage.
+pub const MAST: f64 = 0.875
+
+/// What the timeline shows.
+@derive(Copy, Eq, Show)
+pub struct View {
+    pub t: f64
+    pub span: f64
+    pub width: f64
+    pub at: f64 = MAST
+}
+
+pub fn View.left(v: View) -> f64 { v.t - v.span * v.at }
+pub fn View.x_of(v: View, at: f64) -> f64 { (at - v.left()) * v.width / v.span }
+pub fn View.time_at(v: View, x: f64) -> f64 { v.left() + x * v.span / v.width }
+
+pub fn zoomed(span: f64, factor: f64) -> f64 {
+    if !std.f64.is_finite(factor) || factor <= 0.0 { return span }
+    std.f64.clamp(span * factor, MIN_SPAN, MAX_SPAN)
+}
+
+/// The smallest round step that leaves at least `min_px` between labels.
+pub fn label_step(v: View, min_px: f64) -> f64 {
+    let steps: Vec<f64> = [5.0, 10.0, 30.0, 60.0, 300.0, 600.0, 1800.0, 3600.0, 7200.0, 14400.0, 21600.0, 43200.0]
+    for s in steps {
+        if s * v.width / v.span >= min_px { return s }
+    }
+    86400.0
+}
+
+/// Index of the last item starting at or before `t`.
+pub fn seg_before(segs: [Seg], t: f64) -> Option<u64> {
+    let lo: u64 = 0
+    let hi: u64 = segs.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if segs[mid].start <= t { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == 0 { .None } else { .Some(lo - 1) }
+}
+
+/// Recordings are cut into pieces that do not quite touch; a smaller hole is not a gap.
+pub const JOIN: f64 = 1.5
+
+pub fn recorded_at(segs: [Seg], t: f64) -> bool {
+    let .Some(i) = seg_before(segs, t) else { return false }
+    t <= segs[i].end + JOIN
+}
+
+/// The nearest later moment with footage, for stepping over gaps.
+pub fn next_recorded(segs: [Seg], t: f64) -> Option<f64> {
+    if recorded_at(segs, t) { return .Some(t) }
+    let i: u64 = match seg_before(segs, t) { .Some(k) => k + 1, .None => 0 }
+    if i < segs.len() { .Some(segs[i].start) } else { .None }
+}
+
+/// Frigate joins the pieces from `from` on without their gaps, so a moment in the file is the
+/// footage before it, not the clock time since `from`.
+pub fn to_play(segs: [Seg], from: f64, t: f64) -> f64 {
+    let sum: f64 = 0.0
+    let i: u64 = match seg_before(segs, from + 0.01) { .Some(k) => k, .None => 0 }
+    while i < segs.len() {
+        let s = segs[i]
+        if t <= s.start { return sum }
+        if t < s.end { return sum + (t - s.start) }
+        sum += s.end - s.start
+        i += 1
+    }
+    sum
+}
+
+/// Replaces everything that starts in `[from, to)` with the matching part of `fresh`.
+pub fn merge(mut segs: Vec<Seg>, fresh: [Seg], from: f64, to: f64) {
+    segs.retain { s => s.start < from || s.start >= to }
+    for s in fresh {
+        if s.start >= from && s.start < to && s.end > s.start { segs.push(s) }
+    }
+    segs.sort_by { a, b => if a.start < b.start { Ordering.Less } else if a.start > b.start { Ordering.Greater } else { Ordering.Equal } }
+}
+
+priv fn two(mut out: str, n: i64) {
+    if n < 10 { out.push("0") }
+    std.text.push_i64(mut out, n)
+}
+
+/// `HH:MM` or `HH:MM:SS` for local time.
+pub fn clock(epoch: f64, utc_offset: i64, seconds: bool) -> str {
+    let s = (std.f64.floor(epoch).to_i64() + utc_offset) % 86400
+    let out: str = ""
+    two(mut out, s / 3600)
+    out.push(":")
+    two(mut out, s / 60 % 60)
+    if seconds {
+        out.push(":")
+        two(mut out, s % 60)
+    }
+    out
+}
+
+/// Days since 1 January 1970, in local time.
+pub fn day_number(epoch: f64, utc_offset: i64) -> i64 { (std.f64.floor(epoch).to_i64() + utc_offset) / 86400 }
+
+@derive(Copy, Eq, Show)
+pub struct Date { pub year: i64, pub month: i64, pub day: i64 }
+
+/// Howard Hinnant's conversions between day numbers and dates, for dates after 1970.
+pub fn date_of(days: i64) -> Date {
+    let z = days + 719468
+    let era = z / 146097
+    let doe = z % 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }
+    Date { year: yoe + era * 400 + (if month <= 2 { 1 } else { 0 }), month, day: doy - (153 * mp + 2) / 5 + 1 }
+}
+
+pub fn day_of(d: Date) -> i64 {
+    let y = if d.month <= 2 { d.year - 1 } else { d.year }
+    let era = y / 400
+    let yoe = y - era * 400
+    let doy = (153 * (if d.month > 2 { d.month - 3 } else { d.month + 9 }) + 2) / 5 + d.day - 1
+    era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468
+}
+
+/// First day of the month `by` months away.
+pub fn month_step(d: Date, by: i64) -> Date {
+    let n = d.year * 12 + d.month - 1 + by
+    Date { year: n / 12, month: n % 12 + 1, day: 1 }
+}
+
+/// Day number of `2027-01-31`.
+pub fn parse_day(s: str) -> Option<i64> {
+    let parts = s.split("-")
+    if parts.len() != 3 { return .None }
+    let y = std.num.parse_i64(parts[0]) catch { _ => return .None }
+    let m = std.num.parse_i64(parts[1]) catch { _ => return .None }
+    let d = std.num.parse_i64(parts[2]) catch { _ => return .None }
+    if m < 1 || m > 12 || d < 1 || d > 31 { return .None }
+    .Some(day_of(Date { year: y, month: m, day: d }))
+}
+
+pub fn month_name(m: i64) -> str {
+    let months: Vec<str> = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+    months[(m - 1).to_u64()].clone()
+}
+
+/// `Friday 1 January`.
+pub fn day(epoch: f64, utc_offset: i64) -> str {
+    let names: Vec<str> = ["Thursday", "Friday", "Saturday", "Sunday", "Monday", "Tuesday", "Wednesday"]
+    let days = day_number(epoch, utc_offset)
+    let d = date_of(days)
+    "${names[(days % 7).to_u64()]} ${d.day} ${month_name(d.month)}"
+}

@@ -1,35 +1,36 @@
 # Porthole brand
 
-Source of truth: the Claude Design project (screen 2e). SVG is the canonical format; export PNGs from these at build time for store assets.
+The SVG files are the originals. `desktop/icon.icns` is made from `icon.svg` with `make icon`.
 
 ## The mark
 
-A ring, a lit half, an aperture at the centre. A porthole and a lens read the same way, so it works at 16px in a menu bar and at 512px in a store listing.
+A round window with the playhead in it. Left of the line is what is recorded, in full strength; right of it what is still to come, faint. The app draws the same line through its timeline.
 
 | File | Use |
 |---|---|
-| `mark.svg` | Light backgrounds. Teal `#1B5E5A`, aperture white |
-| `mark-dark.svg` | Dark backgrounds. Muted teal `#7FB8B2`, aperture ink |
-| `mark-mono.svg` | Single-colour contexts (uses `currentColor`) |
-| `wordmark.svg` / `wordmark-dark.svg` | Mark + "Porthole" in Archivo 700 |
-| `icon.svg` | App icon source, teal tile, white mark (1024×1024) |
-| `icon-adaptive-foreground.svg` | Android adaptive foreground, transparent, mark in safe zone |
+| `mark.svg` | Light backgrounds |
+| `mark-dark.svg` | Dark backgrounds |
+| `mark-mono.svg` | One colour (uses `currentColor`) |
+| `wordmark.svg`, `wordmark-dark.svg` | Mark and name, with the letters drawn as paths |
+| `icon.svg` | App icon (1024 by 1024) |
 
-The store listing adds "for Frigate" in regular weight next to the wordmark. The app itself never does.
+## Colours
 
-## Palette
+The same values are in `desktop/src/look.blood`. Everything is neutral grey, so that the pictures are the only thing with colour. One accent marks the present, and each kind of activity has a colour.
 
-| Hex | Role |
-|---|---|
-| `#1B5E5A` | accent (teal) · person events |
-| `#E6F0EE` | accent soft (selected states, chips) |
-| `#0F1719` | ink |
-| `#F7F8FA` | paper |
-| `#C2410C` | car events · recording |
-| `#8B5CF6` | animal events |
-| `#4ADE80` | live indicator |
+| Name | Hex | Role |
+|---|---|---|
+| Back | `#0E0E0E` | window |
+| Card | `#1C1C1C` | groups of buttons, hovered rows |
+| Lift | `#383838` | chosen button |
+| White | `#F7F7F7` | text, play button, chosen filter and day |
+| Grey | `#A1A1A1` | secondary text, movement |
+| Accent | `#FF5230` | playhead, live dot |
+| Live | `#DB3818` | the accent, dark enough to carry white text |
+| Person | `#FFC245` | people |
+| Vehicle | `#B794FF` | vehicles |
+| Animal | `#4FDB9A` | animals |
 
 ## Type
 
-- **Archivo** — everything that is words. 700 titles, 600 labels, 400/500 body.
-- **JetBrains Mono** — anything numeric: clocks, URLs, resolutions, ids, latency.
+The app uses the Mac's own typeface, with equal-width digits for every clock. The name in the wordmark is drawn for this project: one line of even width with round ends, built from the same circle as the mark.

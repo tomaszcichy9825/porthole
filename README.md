@@ -1,48 +1,81 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/brand/mark-dark.svg">
-    <img src="assets/brand/mark.svg" width="96" height="96" alt="Porthole logo: a teal ring with a lit half and an aperture at the centre">
+    <img src="assets/brand/mark.svg" width="96" height="96" alt="Porthole logo: a round window with an orange playhead">
   </picture>
 </p>
 
 <h1 align="center">Porthole</h1>
 
-<p align="center"><strong>A fast, native, cross-platform client for <a href="https://frigate.video">Frigate NVR</a>.</strong></p>
+<p align="center"><strong>A fast Mac app for <a href="https://frigate.video">Frigate NVR</a>.</strong></p>
 
 <p align="center">
-  <a href="LICENSE"><img src="https://img.shields.io/badge/licence-MPL--2.0-1B5E5A" alt="MPL-2.0 licence"></a>
-  <img src="https://img.shields.io/badge/status-pre--alpha-C2410C" alt="Pre-alpha status">
-  <a href="https://github.com/sponsors/tomaszcichy9825"><img src="https://img.shields.io/badge/sponsor-%E2%9D%A4-E6F0EE" alt="Sponsor"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/licence-MPL--2.0-383838" alt="MPL-2.0 licence"></a>
+  <img src="https://img.shields.io/badge/status-pre--alpha-FF5230" alt="Pre-alpha status">
+  <a href="https://github.com/sponsors/tomaszcichy9825"><img src="https://img.shields.io/badge/sponsor-%E2%9D%A4-A1A1A1" alt="Sponsor"></a>
 </p>
 
-> The native Frigate app that doesn't freeze. Live view and instant-rewind recordings, hardware-decoded, no cloud.
+Drag the timeline and every camera follows, without the browser's stutter. Live and recordings share one window and one timeline, and a list beside them shows what happened that day.
 
-**Status: pre-alpha.** Nothing to install yet. Watch/star the repo if you're interested.
+![Porthole with three cameras, the activity list and the timeline](assets/screenshot.png)
 
-## Why
+<p align="center"><sub>Shown with generated test footage.</sub></p>
 
-Frigate's only first-party client is a browser web UI. Browsers decode video through MSE/WebCodecs, which chokes on high-resolution H.264/H.265 footage: playback stutters, fast-forward throws decode errors, and reviewing recordings freezes the tab. This is a client decode problem, not a server, disk or network problem.
+**Status: pre-alpha.** It works, and things will still change.
 
-Porthole delegates all decoding to the platform's hardware decoder (ExoPlayer on Android, AVPlayer on iOS, libVLC for RTSP). The app never touches raw frames.
+## Install
 
-## Planned features (v1)
+Needs macOS 15 or later on Apple silicon, and a Frigate server.
 
-- Add one or more Frigate servers by URL; works over LAN, Tailscale, WireGuard or any reachable URL
-- Live view via RTSP restream, hardware-decoded, main/sub stream toggle
-- Recordings player with a scrubbable timeline (HLS VOD): seek, rewind, fast-forward, jump-to-time
-- Events list with thumbnails, filterable by camera, label and time
-- H.265 support
-- Local-first and private: video never leaves your network, no account, no telemetry
+Download the disk image from [Releases](https://github.com/tomaszcichy9825/porthole/releases), open it and drag Porthole to Applications. Or build it yourself: see [Development](#development).
 
-## Tech
+## Using it
 
-Expo (React Native) + TypeScript. Native video via `expo-video` (recordings, HLS) and libVLC (live RTSP). See [docs/spec.md](docs/spec.md) for the full product specification.
+Open the app and enter your Frigate address. The user and password are optional; the password is kept in your Mac's Keychain.
+
+| Do this | To |
+|---|---|
+| Drag or scroll the timeline | Move through time on all cameras |
+| Click the timeline | Jump to that moment |
+| Pinch, ⌘-scroll, or ↑ ↓ | Zoom the timeline |
+| Click a camera | Enlarge it; click again or press Esc to go back |
+| Scroll on an enlarged camera | Magnify it; drag to look around |
+| Click something in the activity list | Play it |
+| Click the date, or D | Choose a day; days without recordings are dim |
+| Space | Play or pause |
+| ← → | Step 10 seconds (with ⇧, one minute) |
+| [ ] | Previous or next activity |
+| S, C | Save a picture or a clip to Downloads |
+| V | Hide, rename and arrange cameras |
+| A, M, F | Activity list, sound of recordings, full screen |
+| L | Back to live |
+| ⌘, | Change server |
+
+The gear button lists every shortcut.
+
+Lanes show what was recorded, how much movement there was, and detections. Dark stretches have no recording. For cameras without detections, the activity list shows the day's busiest moments instead.
+
+Live view has no sound yet.
+
+## How it is fast
+
+While you drag, Porthole shows Frigate's small preview clips, which it downloads ahead and decodes in hardware. When you stop, the full recording opens at that exact moment and replaces the preview. See [the design](docs/superpowers/specs/2027-01-01-blood-desktop-design.md).
+
+Live view uses the live streams (go2rtc) configured in Frigate.
 
 ## Development
 
+Needs macOS 15 or later on Apple silicon, Xcode's command line tools, and [Blood](https://github.com/anomalyco/blood) 0.0.30.
+
 ```sh
-make help
+make run        # build and open the app
+make install    # build it and put it in your Applications folder
+make test       # unit tests
+make mock       # a fake Frigate with generated footage on localhost:5055
+make selfcheck  # drive the app against `make mock` and check every picture
 ```
+
+`make app` signs with your Developer ID certificate if your keychain has one. Without one it signs ad hoc, and macOS asks again for Keychain access after every rebuild.
 
 ## Support
 

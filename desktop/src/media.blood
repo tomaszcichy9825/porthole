@@ -1,0 +1,60 @@
+/// The functions of `media/media.m`.
+namespace porthole.media
+
+/// Where a camera's frames come from.
+@repr(u64) @derive(Copy, Eq, Show)
+pub enum Source { Preview, Play, Live }
+
+pub const EV_HTTP: u32 = 1
+pub const EV_LIVE_DATA: u32 = 2
+pub const EV_LIVE_TEXT: u32 = 3
+pub const EV_LIVE_CLOSED: u32 = 4
+pub const EV_PINCH: u32 = 5
+pub const EV_CLIP: u32 = 6
+pub const EV_LOGIN: u32 = 7
+pub const EV_THUMB: u32 = 8
+pub const EV_SAVED: u32 = 9
+
+extern service Media {
+    fn start(host: u64, base: [u8]) -> u32 = "pm_start"
+    fn stop() = "pm_stop"
+    fn now() -> f64 = "pm_now"
+    fn utc_offset(epoch: f64) -> i64 = "pm_utc_offset"
+
+    fn next(mut ident: u64, mut status: i64, mut len: u64) -> u32 = "pm_next"
+    fn take(mut out: [u8]) -> u64 = "pm_take"
+    fn get(ident: u64, path: [u8]) = "pm_get"
+    fn login_panel() = "pm_login_panel"
+
+    fn frame(cam: u64, src: u64, mut pts: f64, mut w: u32, mut h: u32) -> u64 = "pm_frame"
+    fn reshow(cam: u64) = "pm_reshow"
+    fn probe(cam: u64, fx: f32, fy: f32) -> u32 = "pm_probe"
+
+    fn clip_load(cam: u64, ident: u64, path: [u8], priority: f32) = "pm_clip_load"
+    fn clip_seek(cam: u64, ident: u64, t: f64) = "pm_clip_seek"
+
+    fn still_seek(cam: u64, ident: u64, path: [u8]) = "pm_still_seek"
+    fn still_load(cam: u64, ident: u64, path: [u8]) = "pm_still_load"
+    fn still_trim(cam: u64, ident: u64) = "pm_still_trim"
+
+    fn thumb_load(ident: u64, path: [u8], t: f64) = "pm_thumb_load"
+    fn thumb(ident: u64) -> u64 = "pm_thumb"
+
+    fn save_frame(cam: u64, name: [u8]) = "pm_save_frame"
+    fn save_clip(path: [u8], name: [u8]) = "pm_save_clip"
+    fn reveal() = "pm_reveal"
+    fn text(what: u32, mut out: [u8]) -> u64 = "pm_text"
+    fn keep_view(view: [u8]) = "pm_keep_view"
+
+    fn play_sound(cam: u64, on: u32) = "pm_play_sound"
+    fn play_open(cam: u64, path: [u8], at: f64, rate: f32) = "pm_play_open"
+    fn play_seek(cam: u64, at: f64) = "pm_play_seek"
+    fn play_rate(cam: u64, rate: f32) = "pm_play_rate"
+    fn play_state(cam: u64, mut at: f64) -> u32 = "pm_play_state"
+    fn play_close(cam: u64) = "pm_play_close"
+
+    fn live_open(cam: u64, path: [u8], hello: [u8]) = "pm_live_open"
+    fn live_close(cam: u64) = "pm_live_close"
+    fn live_config(cam: u64, codec: u32, w: u32, h: u32, cfg: [u8]) = "pm_live_config"
+    fn live_sample(cam: u64, data: [u8], key: u32) = "pm_live_sample"
+}

@@ -1,0 +1,157 @@
+/// Splits the fragmented MP4 that go2rtc streams into samples for the video decoder.
+/// Only the first video track is read; sound is skipped.
+namespace porthole.fmp4
+
+@derive(Copy, Eq, Show)
+pub enum Codec { H264, H265 }
+
+@derive(Eq, Show)
+pub struct Track {
+    pub id: u32
+    pub codec: Codec
+    pub width: u32
+    pub height: u32
+    /// The `avcC` or `hvcC` box body, which the decoder reads as is.
+    pub config: Vec<u8>
+}
+
+/// Where one sample lies in the message, and whether decoding can start there.
+@derive(Copy, Eq, Show)
+pub struct Sample {
+    pub at: u64
+    pub len: u64
+    pub key: bool
+}
+
+/// A box: its body is `bytes[at..end]`.
+@derive(Copy, Eq)
+priv struct Atom { kind: u32, at: u64, end: u64 }
+
+priv fn code(s: str) -> u32 { std.bytes.load_u32_be(std.bytes.of_str(s).view_of(), 0) }
+
+/// The box at `at`, or nothing when its header or size does not fit before `end`.
+priv fn atom(bytes: [u8], at: u64, end: u64) -> Option<Atom> {
+    if end > bytes.len() || at + 8 > end { return .None }
+    let size = std.bytes.load_u32_be(bytes, at).to_u64()
+    let kind = std.bytes.load_u32_be(bytes, at + 4)
+    let head: u64 = 8
+    if size == 1 {
+        if at + 16 > end { return .None }
+        size = std.bytes.load_u64_be(bytes, at + 8)
+        head = 16
+    } else if size == 0 {
+        size = end - at
+    }
+    if size < head || size > end - at { return .None }
+    .Some(Atom { kind, at: at + head, end: at + size })
+}
+
+priv fn find(bytes: [u8], from: u64, end: u64, kind: str) -> Option<Atom> {
+    let want = code(kind)
+    let at = from
+    while true {
+        let .Some(a) = atom(bytes, at, end) else { return .None }
+        if a.kind == want { return .Some(a) }
+        at = a.end
+    }
+    .None
+}
+
+priv fn path(bytes: [u8], within: Atom, kinds: [str]) -> Option<Atom> {
+    let a = within
+    for k in kinds {
+        let .Some(next) = find(bytes, a.at, a.end, k) else { return .None }
+        a = next
+    }
+    .Some(a)
+}
+
+/// Reads the track description when `bytes` holds one.
+pub fn track(bytes: [u8]) -> Option<Track> {
+    let .Some(moov) = find(bytes, 0, bytes.len(), "moov") else { return .None }
+    let at = moov.at
+    while true {
+        let .Some(a) = atom(bytes, at, moov.end) else { return .None }
+        at = a.end
+        if a.kind != code("trak") { continue }
+        let .Some(tkhd) = path(bytes, a, ["tkhd"]) else { continue }
+        let .Some(stsd) = path(bytes, a, ["mdia", "minf", "stbl", "stsd"]) else { continue }
+        // stsd: version, entry count, then the first entry.
+        let .Some(entry) = atom(bytes, stsd.at + 8, stsd.end) else { continue }
+        let hevc = entry.kind == code("hvc1") || entry.kind == code("hev1")
+        if !hevc && entry.kind != code("avc1") && entry.kind != code("avc3") { continue }
+        // A visual sample entry has 78 bytes before its child boxes.
+        if entry.at + 78 > entry.end { continue }
+        let .Some(cfg) = find(bytes, entry.at + 78, entry.end, if hevc { "hvcC" } else { "avcC" }) else { continue }
+        if tkhd.at + 24 > tkhd.end { continue }
+        let id_at = if bytes[tkhd.at] == 1 { tkhd.at + 20 } else { tkhd.at + 12 }
+        return .Some(Track {
+            id: std.bytes.load_u32_be(bytes, id_at)
+            codec: if hevc { .H265 } else { .H264 }
+            width: std.bytes.load_u16_be(bytes, entry.at + 24).to_u32()
+            height: std.bytes.load_u16_be(bytes, entry.at + 26).to_u32()
+            config: bytes[cfg.at..cfg.end].to_vec()
+        })
+    }
+    .None
+}
+
+priv const NOT_SYNC: u32 = 0x10000
+
+/// Lists the samples of `track_id` in every fragment of `bytes`. Anything malformed ends the
+/// walk: the stream carries on at its next message.
+pub fn samples(bytes: [u8], track_id: u32) -> Vec<Sample> {
+    let out: Vec<Sample> = []
+    let at: u64 = 0
+    while true {
+        let .Some(a) = atom(bytes, at, bytes.len()) else { break }
+        let moof_at = at
+        at = a.end
+        if a.kind != code("moof") { continue }
+        let inner = a.at
+        while true {
+            let .Some(traf) = atom(bytes, inner, a.end) else { break }
+            inner = traf.end
+            if traf.kind != code("traf") { continue }
+            read_traf(bytes, moof_at, traf, track_id, mut out)
+        }
+    }
+    out
+}
+
+priv fn read_traf(bytes: [u8], moof_at: u64, traf: Atom, track_id: u32, mut out: Vec<Sample>) {
+    let .Some(tfhd) = find(bytes, traf.at, traf.end, "tfhd") else { return }
+    let r = std.bytes.Reader.new(bytes[tfhd.at..tfhd.end])
+    let .Some(tf) = r.u32_be() else { return }
+    let .Some(id) = r.u32_be() else { return }
+    if id != track_id { return }
+    let base = moof_at
+    if tf & 0x1 != 0 { base = r.u64_be() ?? return }
+    if tf & 0x2 != 0 { let _ = r.skip(4) }
+    if tf & 0x8 != 0 { let _ = r.skip(4) }
+    let def_size: u32 = if tf & 0x10 != 0 { r.u32_be() ?? return } else { 0 }
+    let def_flags: u32 = if tf & 0x20 != 0 { r.u32_be() ?? return } else { 0 }
+
+    let .Some(trun) = find(bytes, traf.at, traf.end, "trun") else { return }
+    let t = std.bytes.Reader.new(bytes[trun.at..trun.end])
+    let fl = t.u32_be() ?? return
+    let count = t.u32_be() ?? return
+    let pos = base
+    if fl & 0x1 != 0 {
+        let off = t.i32_be() ?? return
+        if off < 0 { return }
+        pos = base + off.to_u64()
+    }
+    let first_flags: Option<u32> = if fl & 0x4 != 0 { t.u32_be() } else { .None }
+    for i in 0..count {
+        if fl & 0x100 != 0 { let _ = t.skip(4) }
+        let size = if fl & 0x200 != 0 { t.u32_be() ?? return } else { def_size }
+        let flags = if fl & 0x400 != 0 { t.u32_be() ?? return } else { def_flags }
+        if fl & 0x800 != 0 { let _ = t.skip(4) }
+        if i == 0 && first_flags is .Some(f) { flags = f }
+        let len = size.to_u64()
+        if len == 0 || pos > bytes.len() || len > bytes.len() - pos { return }
+        out.push(Sample { at: pos, len, key: flags & NOT_SYNC == 0 })
+        pos += len
+    }
+}

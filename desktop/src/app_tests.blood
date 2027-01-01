@@ -1,0 +1,128 @@
+namespace porthole.app
+
+priv fn sample() -> App {
+    // The timeline is 1,000 points wide and shows 1,000 seconds.
+    App { now: 100000.0, t: 100000.0, w: 1000.0 + GUTTER + EDGE, span: 1000.0 }
+}
+
+test "dragging right goes back in time and leaves live" {
+    let a = sample()
+    apply(mut a, .Grab(500.0))
+    apply(mut a, .Drag(600.0))
+    assert !a.live && a.t == 99900.0
+    apply(mut a, .Drop(600.0))
+    assert a.t == 99900.0 && a.grab is .None && moving(a)
+    a.now += 1.0
+    assert !moving(a)
+}
+
+test "dragging past the present is live" {
+    let a = sample()
+    go(mut a, 99000.0)
+    apply(mut a, .Grab(900.0))
+    apply(mut a, .Drag(-500.0))
+    assert a.live && a.t == a.now
+}
+
+test "a click goes to the clicked time" {
+    let a = sample()
+    apply(mut a, .Grab(250.0))
+    apply(mut a, .Drag(251.0))
+    apply(mut a, .Drop(251.0))
+    assert a.t == 99376.0
+}
+
+test "clicking the enlarged camera goes back to the grid" {
+    let a = sample()
+    a.cams = [Cam { info: porthole.api.CameraInfo { name: "a", title: "a", stream: "a", aspect: 1.78, order: 0 } }]
+    apply(mut a, .Focus(0))
+    assert a.focus == .Some(0)
+    apply(mut a, .Focus(0))
+    assert a.focus is .None
+    apply(mut a, .Focus(7))
+    assert a.focus is .None
+}
+
+priv fn ev(t: f64) -> porthole.api.Event { porthole.api.Event { camera: "a", label: "car", start: t, end: .Some(t + 5.0) } }
+
+test "event buttons step through events in time order" {
+    let a = sample()
+    a.cams = [Cam { info: porthole.api.CameraInfo { name: "a", title: "a", stream: "a", aspect: 1.78, order: 0 }, events: [ev(99000.0), ev(99500.0), ev(98000.0)] }]
+    a.items = activity(a)
+    apply(mut a, .Event(false))
+    assert a.t == 99500.0
+    apply(mut a, .Event(false))
+    assert a.t == 99000.0
+    apply(mut a, .Event(true))
+    assert a.t == 99500.0
+}
+
+test "three cameras fill a wide window in the best shape" {
+    let (cols, rows, w, h) = grid(3, 1280.0, 650.0)
+    assert cols == 2 && rows == 2
+    assert w * 2.0 <= 1280.0 && h * 2.0 <= 650.0
+}
+
+priv fn cam(name: str) -> Cam { Cam { info: porthole.api.CameraInfo { name: name.clone(), title: name.clone(), stream: name.clone(), aspect: 1.78, order: 0 } } }
+
+test "a camera without detections lists its bursts of movement" {
+    let a = sample()
+    let c = cam("a")
+    for k in 0..200u64 {
+        let t = 90000.0 + k.to_f64() * 10.0
+        c.segs.push(porthole.timeline.Seg { start: t, end: t + 10.0, motion: if k == 50 || k == 51 || k == 120 { 90.0 } else { 2.0 } })
+    }
+    a.cams = [move c]
+    let got = activity(a)
+    assert got.len() == 2
+    assert got[0].start == 91200.0 && got[1].start == 90500.0 && got[1].end == 90520.0
+    a.cams[0].hidden = true
+    assert activity(a).len() == 0
+}
+
+test "magnifying keeps the point under the pointer still" {
+    let l = magnified(Lens {}, 0.25, 0.75, 2.0)
+    // Where source point p lands: centre + (p - centre) * by.
+    assert std.f64.abs(l.x + (0.25 - l.x) * l.by - 0.25) < 1.0e-9
+    assert std.f64.abs(l.y + (0.75 - l.y) * l.by - 0.75) < 1.0e-9
+    assert magnified(l, 0.25, 0.75, 0.1) == Lens {}
+}
+
+test "the last camera cannot be hidden" {
+    let a = sample()
+    a.cams = [cam("a"), cam("b")]
+    apply(mut a, .Hide(0))
+    apply(mut a, .Hide(1))
+    assert a.cams[0].hidden && !a.cams[1].hidden
+}
+
+test "names, hidden cameras and layout are remembered" {
+    let a = sample()
+    a.cams = [cam("a"), cam("b")]
+    a.cams[0].nick = "Front door"
+    a.cams[1].hidden = true
+    a.shape = .Even
+    a.panel = false
+    let b = sample()
+    b.cams = [cam("a"), cam("b"), cam("new")]
+    recall(mut b, keep(a))
+    assert title(b.cams[0]) == "Front door" && title(b.cams[1]) == "b"
+    assert !b.cams[0].hidden && b.cams[1].hidden && !b.cams[2].hidden
+    assert b.shape is .Even && !b.panel
+}
+
+test "pictures never need more room than there is" {
+    for n in 2..17u64 {
+        for w in [500.0f32, 820.0, 1400.0, 2500.0] {
+            for h in [200.0f32, 600.0, 1300.0] {
+                let (cols, rows, tw, th) = grid(n, w, h)
+                assert tw * cols.to_f32() + GAP * (cols - 1).to_f32() <= w + 0.1
+                assert th * rows.to_f32() + GAP * (rows - 1).to_f32() <= h + 0.1
+                let (big, small, cols) = beside(n, w, h)
+                let rows = (n - 1 + cols - 1) / cols
+                assert big + (small + GAP) * cols.to_f32() <= w + 0.1 && big * 9.0 / 16.0 <= h + 0.1
+                assert small * 9.0 / 16.0 * rows.to_f32() + GAP * (rows - 1).to_f32() <= h + 0.1
+            }
+        }
+    }
+}
