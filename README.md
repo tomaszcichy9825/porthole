@@ -69,7 +69,7 @@ Needs macOS 15 or later on Apple silicon, Xcode's command line tools, and [Blood
 
 ```sh
 make run        # build and open the app
-make install    # build it and put it in /Applications
+make install    # build it and put it in your Applications folder
 make test       # unit tests
 make mock       # a fake Frigate with generated footage on localhost:5055
 make selfcheck  # drive the app against `make mock` and check every picture

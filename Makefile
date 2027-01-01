@@ -26,10 +26,12 @@ icon: ## Make desktop/icon.icns from assets/brand/icon.svg
 run: app ## Build and open the app
 	open $(APP)
 
-install: app ## Copy the app to /Applications
-	@! pgrep -qf '^/Applications/Porthole.app/' || (echo "Porthole is running from /Applications. Quit it first." && exit 1)
-	rm -rf /Applications/Porthole.app
-	cp -R $(APP) /Applications/Porthole.app
+# Your own Applications folder when the shared one needs an administrator.
+DEST ?= $(if $(shell test -w /Applications && echo yes),/Applications,$(HOME)/Applications)
+install: app ## Copy the app to the Applications folder
+	@! pgrep -qf '^$(DEST)/Porthole.app/' || (echo "Porthole is running from $(DEST). Quit it first." && exit 1)
+	mkdir -p "$(DEST)" && rm -rf "$(DEST)/Porthole.app"
+	cp -R $(APP) "$(DEST)/Porthole.app"
 
 test: ## Run the unit tests
 	cd desktop && $(BLOOD) check && $(BLOOD) test
